@@ -58,7 +58,11 @@ jobs:
           "$HOME/.blood/bin/blood" --version
 
       - name: Fetch locked dependencies
-        run: blood pkg fetch --frozen
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          git diff --exit-code package.lock
 
       - name: Check
         run: blood check
