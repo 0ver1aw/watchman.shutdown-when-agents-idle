@@ -1,4 +1,4 @@
-# watchman
+# Watchman: Shutdown When Agents Idle
 
 在 WSL 中监控 OpenCode、agy CLI 与 Antigravity 桌面端三个来源的活动；当所有来源持续空闲达到设定时间后，调用 Windows `shutdown.exe` 安排倒计时关机，倒计时期间任一来源恢复活跃或状态不确定则取消关机。
 
