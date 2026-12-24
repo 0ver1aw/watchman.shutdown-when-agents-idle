@@ -1,0 +1,264 @@
+namespace watchman
+
+// 纯解析与判定：不触达任何 host 服务，便于 100% 离线测试与 fail-closed 验证。
+
+pub fn parse_opencode_active(raw: str) -> Result<Vec<str>, str> {
+    try {
+        let c = std.json.Cursor.new(raw)
+        let data = c.get_field("data")?
+        match data {
+            .None => .Err("opencode active response has no data field"),
+            .Some(d) => {
+                let k = d.kind()?
+                if k is .Null {
+                    // 旧逻辑兼容：data=null => 无活跃会话
+                    .Ok(Vec.new())
+                } else if k is .Object {
+                    let it = d
+                    let ids: Vec<str> = Vec.new()
+                    while it.next_field()? is .Some(fld) {
+                        let id = fld.key_str()?
+                        if !session_id_safe(id) {
+                            return .Err("opencode active snapshot contains invalid session id")
+                        }
+                        ids.push(id)
+                    }
+                    .Ok(ids)
+                } else if k is .Array {
+                    let it = d
+                    let ids: Vec<str> = Vec.new()
+                    while it.next_elem()? is .Some(elem) {
+                        let ek = elem.kind()?
+                        if ek is .Str {
+                            let id = elem.as_str()?
+                            if !session_id_safe(id) {
+                                return .Err("opencode active snapshot contains invalid session id")
+                            }
+                            ids.push(id)
+                        } else if ek is .Object {
+                            let by_id = elem.opt_str("id")?
+                            let chosen = match by_id {
+                                .Some(id) => Option.Some(id),
+                                .None => elem.opt_str("sessionID")?,
+                            }
+                            match chosen {
+                                .Some(id) => {
+                                    if !session_id_safe(id) {
+                                        return .Err("opencode active snapshot contains invalid session id")
+                                    }
+                                    ids.push(id)
+                                },
+                                .None => return .Err("opencode active session entry missing id/sessionID"),
+                            }
+                        } else if ek is .Null {
+                            // 旧逻辑过滤空条目
+                        } else {
+                            return .Err("opencode active snapshot contains unexpected session entry")
+                        }
+                    }
+                    .Ok(ids)
+                } else {
+                    .Err("opencode active data is neither object, array nor null")
+                }
+            },
+        }
+    } catch {
+        std.json.Bad { .. } => .Err("opencode active response is not valid JSON"),
+    }
+}
+
+// /api/shell 的 Shell.Info.status 官方枚举为 running/exited/timeout/killed；
+// running 活跃，已知终态空闲，未知值 fail-closed 成 unknown。
+pub fn shell_status_is_active(st: str) -> bool {
+    st == "running"
+}
+
+pub fn shell_status_is_terminal(st: str) -> bool {
+    st == "exited" || st == "timeout" || st == "killed"
+}
+
+pub fn parse_opencode_shell(raw: str) -> Result<bool, str> {
+    try {
+        let c = std.json.Cursor.new(raw)
+        let data = c.get_field("data")?
+        match data {
+            .None => .Err("opencode shell response has no data field"),
+            .Some(d) => {
+                let k = d.kind()?
+                if k is .Null {
+                    .Ok(false)
+                } else if k is .Array {
+                    let it = d
+                    let running = false
+                    while it.next_elem()? is .Some(elem) {
+                        let ek = elem.kind()?
+                        if ek is .Object {
+                            match elem.opt_str("status")? {
+                                .Some(st) => {
+                                    if shell_status_is_active(st) {
+                                        running = true
+                                    } else if !shell_status_is_terminal(st) {
+                                        return .Err("opencode shell entry has unknown status: $st")
+                                    }
+                                },
+                                .None => return .Err("opencode shell entry missing status"),
+                            }
+                        } else {
+                            return .Err("opencode shell response contains non-object entry")
+                        }
+                    }
+                    .Ok(running)
+                } else {
+                    .Err("opencode shell data is neither array nor null")
+                }
+            },
+        }
+    } catch {
+        std.json.Bad { .. } => .Err("opencode shell response is not valid JSON"),
+    }
+}
+
+pub fn parse_parent_id(raw: str) -> Result<Option<str>, str> {
+    try {
+        let c = std.json.Cursor.new(raw)
+        let data = c.get_field("data")?
+        match data {
+            .None => .Err("opencode session response has no data field"),
+            .Some(d) => {
+                let k = d.kind()?
+                if k is .Null {
+                    .Ok(.None)
+                } else if k is .Object {
+                    match d.opt_str("parentID")? {
+                        .None => .Ok(.None),
+                        .Some(p) => {
+                            if p.len() == 0 {
+                                .Ok(.None)
+                            } else if !session_id_safe(p) {
+                                .Err("opencode session parentID has invalid characters")
+                            } else {
+                                .Ok(.Some(p))
+                            }
+                        },
+                    }
+                } else {
+                    .Err("opencode session data is not an object")
+                }
+            },
+        }
+    } catch {
+        std.json.Bad { .. } => .Err("opencode session response is not valid JSON"),
+    }
+}
+
+pub fn parse_agy_list(out: str) -> Result<Vec<str>, str> {
+    let lines = std.text.lines(out)
+    let header_found = false
+    let rows: Vec<str> = Vec.new()
+    for line in move lines {
+        if !header_found {
+            if std.text.contains(line, "STATUS") && std.text.contains(line, "ID") {
+                header_found = true
+            }
+        } else {
+            let t = std.text.trim(line)
+            if t.len() == 0 {
+                continue
+            }
+            let toks = std.text.split_whitespace(t)
+            if toks.len() < 6 {
+                return .Err("malformed agy conversations list row")
+            }
+            // 列：ID SIZE_NUMBER SIZE_UNIT YYYY-MM-DD HH:MM STATUS TITLE...
+            if !session_id_safe(toks[0]) {
+                return .Err("agy conversations list row has invalid conversation id")
+            }
+            rows.push(toks[5].clone())
+        }
+    }
+    if !header_found {
+        return .Err("agy conversations list header not found")
+    }
+    .Ok(rows)
+}
+
+pub fn agy_status_is_idle(st: str) -> bool {
+    st == "idle"
+}
+
+pub fn agy_status_is_active(st: str) -> bool {
+    st == "active" || st == "running" || st == "busy" || st == "working" || st == "in_progress"
+}
+
+// 只看首个参数：`agy server`/`agy conversations ...`/help/version 才算管理/常驻/查询；
+// 不能扫描所有参数，否则 `agy --print "server"` 会被误判成管理进程而漏掉活跃。
+fn agy_first_arg_is_quiet(a: str) -> bool {
+    a == "server" || a == "conversations" || a == "acp" || a == "mcp" || a == "help" || a == "version" || a == "update" || a == "completion" || a == "--help" || a == "-h" || a == "--version"
+}
+
+// pgrep -a -x agy：跳过 `agy server` 等常驻/管理进程，只认真正的 CLI 活跃进程。
+pub fn parse_agy_procs(out: str) -> Result<bool, str> {
+    let lines = std.text.lines(out)
+    let active = false
+    for line in move lines {
+        let t = std.text.trim(line)
+        if t.len() == 0 {
+            continue
+        }
+        let toks = std.text.split_whitespace(t)
+        if toks.len() < 2 {
+            return .Err("malformed pgrep agy row")
+        }
+        // toks[0]=pid, toks[1]=program path, toks[2]=首个子命令/flag；无参数裸 agy 也活跃。
+        if toks.len() == 2 {
+            active = true
+        } else if !agy_first_arg_is_quiet(toks[2]) {
+            active = true
+        }
+    }
+    .Ok(active)
+}
+
+// 解析 transcript.jsonl 单条完整记录的状态；畸形记录直接报错（由调用方记 unknown）。
+pub fn parse_transcript_status(line: str) -> Result<str, str> {
+    try {
+        let validator = std.json.Cursor.new(line)
+        let k = validator.kind()?
+        if !(k is .Object) {
+            return .Err("transcript record is not a JSON object")
+        }
+        // skip_value 严格校验整条 JSON，避免只读前几个字段放过截断内容。
+        validator.skip_value()?
+        let c = std.json.Cursor.new(line)
+        let ty = match c.opt_str("type")? {
+            .Some(v) => v,
+            .None => return .Err("transcript record has no type field"),
+        }
+        let ty_known = ty == "GENERIC" || ty == "PLANNER_RESPONSE" || ty == "SYSTEM_MESSAGE" || ty == "USER_INPUT" || ty == "CHECKPOINT" || ty == "ERROR_MESSAGE"
+        if !ty_known {
+            return .Err("transcript record has unknown type")
+        }
+        match c.opt_str("status")? {
+            .Some(st) => {
+                if st.len() == 0 {
+                    .Err("transcript record has empty status")
+                } else {
+                    .Ok(st)
+                }
+            },
+            .None => .Err("transcript record has no status field"),
+        }
+    } catch {
+        std.json.Bad { .. } => .Err("transcript record is not valid JSON"),
+    }
+}
+
+pub fn transcript_status_is_active(st: str) -> bool {
+    st == "RUNNING" || st == "IN_PROGRESS" || st == "PENDING"
+}
+
+pub fn transcript_status_is_terminal(st: str) -> bool {
+    // 已知终态只代表该步结束/安静候选，不等于整个会话完成；仍由 STABLE=600s 把关。
+    st == "DONE" || st == "CANCELED" || st == "CANCELLED" || st == "ERROR" || st == "INVALID" || st == "FAILED"
+}
+

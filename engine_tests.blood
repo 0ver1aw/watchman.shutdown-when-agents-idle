@@ -1,0 +1,102 @@
+namespace watchman
+
+test "engine never schedules before arming" {
+    let st = engine_new()
+    assert st.phase is .Unarmed
+    let r1 = engine_step(st, 1_000_000_000u64, .Idle, 1_000_000_000u64, 5_000_000_000u64)
+    assert r1.action is .None && r1.state.phase is .Unarmed
+    let r2 = engine_step(r1.state, 2_000_000_000u64, .Unknown, 1_000_000_000u64, 5_000_000_000u64)
+    assert r2.action is .None && r2.state.phase is .Unarmed
+}
+
+test "engine arms on activity, schedules after stable idle, and countdown completes to reset" {
+    let r0 = engine_step(engine_new(), 0, .Active, 10, 5)
+    assert r0.action is .None && r0.state.phase is .Monitoring
+    assert r0.state.idle_started_ns == 0 && r0.state.has_idle_start
+
+    let r1 = engine_step(r0.state, 9, .Idle, 10, 5)
+    assert r1.action is .None && r1.state.phase is .Monitoring
+    assert countdown_remaining_ns(r1.state, 9) == 0
+
+    let r2 = engine_step(r1.state, 10, .Idle, 10, 5)
+    assert r2.action is .Schedule && r2.state.phase is .CountingDown
+    assert r2.state.countdown_deadline_ns == 15
+    assert countdown_remaining_ns(r2.state, 10) == 5
+    assert countdown_remaining_ns(r2.state, 14) == 1
+    assert countdown_remaining_ns(r2.state, 15) == 0
+
+    let r3 = engine_step(r2.state, 14, .Idle, 10, 5)
+    assert r3.action is .None && r3.state.phase is .CountingDown
+
+    // 倒计时走完仍存活 => 重置 idle 并重新监视
+    let r4 = engine_step(r3.state, 15, .Idle, 10, 5)
+    assert r4.action is .CountdownComplete && r4.state.phase is .Monitoring
+    assert r4.state.idle_started_ns == 15 && r4.state.has_idle_start
+    assert !r4.state.has_unknown_start && r4.state.countdown_deadline_ns == 0
+
+    // 重置后重新累计完整稳定期才再次排程
+    let r5 = engine_step(r4.state, 24, .Idle, 10, 5)
+    assert r5.action is .None
+    let r6 = engine_step(r5.state, 25, .Idle, 10, 5)
+    assert r6.action is .Schedule && r6.state.phase is .CountingDown
+    assert r6.state.countdown_deadline_ns == 30
+}
+
+test "engine active during countdown cancels and resets idle" {
+    let a = engine_step(engine_new(), 0, .Active, 10, 5)
+    let s = engine_step(a.state, 10, .Idle, 10, 5)
+    assert s.action is .Schedule
+    let c = engine_step(s.state, 12, .Active, 10, 5)
+    assert c.action is .Cancel && c.state.phase is .Monitoring
+    assert c.state.idle_started_ns == 12 && c.state.countdown_deadline_ns == 0
+
+    let idle = engine_step(c.state, 21, .Idle, 10, 5)
+    assert idle.action is .None
+    let due = engine_step(idle.state, 22, .Idle, 10, 5)
+    assert due.action is .Schedule && due.state.countdown_deadline_ns == 27
+}
+
+test "engine unknown pauses idle timer and cancels countdown fail-closed" {
+    let a = engine_step(engine_new(), 0, .Active, 10, 5)
+    let p1 = engine_step(a.state, 3, .Idle, 10, 5)
+    assert p1.action is .None
+    let u1 = engine_step(p1.state, 5, .Unknown, 10, 5)
+    assert u1.action is .None && u1.state.phase is .Monitoring
+    assert u1.state.has_unknown_start && u1.state.unknown_started_ns == 5
+    let u2 = engine_step(u1.state, 9, .Unknown, 10, 5)
+    assert u2.action is .None && u2.state.unknown_started_ns == 5 // 保持首次 unknown 起点
+
+    // 恢复 idle：unknown 时长从 idle 计时中扣除（起点 0 -> 调整到 7）
+    let i1 = engine_step(u2.state, 12, .Idle, 10, 5)
+    assert i1.action is .None && i1.state.idle_started_ns == 7
+    let i2 = engine_step(i1.state, 16, .Idle, 10, 5)
+    assert i2.action is .None
+    let i3 = engine_step(i2.state, 17, .Idle, 10, 5)
+    assert i3.action is .Schedule && i3.state.countdown_deadline_ns == 22
+
+    // 倒计时内 unknown：立刻取消，重计完整稳定期
+    let cu = engine_step(i3.state, 19, .Unknown, 10, 5)
+    assert cu.action is .Cancel && cu.state.phase is .Monitoring
+    assert cu.state.idle_started_ns == 19 && cu.state.has_unknown_start
+    let resume = engine_step(cu.state, 25, .Idle, 10, 5)
+    assert resume.action is .None && resume.state.idle_started_ns == 25
+    let due = engine_step(resume.state, 35, .Idle, 10, 5)
+    assert due.action is .Schedule && due.state.countdown_deadline_ns == 40
+}
+
+test "engine reset after 90s wait keeps arm and restarts idle" {
+    let a = engine_step(engine_new(), 0, .Active, 10, 5)
+    let r = engine_reset_idle_after_wait(a.state, 105)
+    assert r.phase is .Monitoring && r.idle_started_ns == 105 && r.has_idle_start
+    let u = engine_reset_idle_after_wait(engine_new(), 105)
+    assert u.phase is .Unarmed && !u.has_idle_start
+}
+
+test "shutdown failure code mapping matches WSL interop truncation" {
+    assert shutdown_fail_message(166, false) == "ERROR: shutdown already scheduled（可能已有另一个实例）"
+    assert shutdown_fail_message(92, false) == "ERROR: shutdown already scheduled（可能已有另一个实例）"
+    assert shutdown_fail_message(1190, false) == "ERROR: shutdown already scheduled（可能已有另一个实例）"
+    assert shutdown_fail_message(1116, false) == "ERROR: shutdown already scheduled（可能已有另一个实例）"
+    assert shutdown_fail_message(124, true) == "ERROR: shutdown.exe 超时"
+    assert shutdown_fail_message(1, false) == "ERROR: shutdown.exe /s 失败(exit 1)"
+}

@@ -1,0 +1,173 @@
+namespace watchman
+
+pub struct Options {
+    pub stable_s: u64,
+    pub countdown_s: u64,
+    pub poll_s: u64,
+    pub dry_run: bool,
+    pub once: bool,
+    pub exclude_sessions: Vec<str>,
+}
+
+pub enum CliOutcome {
+    Help,
+    Run(Options),
+    Error(str),
+}
+
+pub const MIN_COUNTDOWN_S: u64 = 30
+
+pub const USAGE: str = "Usage: watchman-blood [options]\n\nMonitor OpenCode, agy CLI and Antigravity desktop activity and shut\ndown Windows after all sources stay idle for STABLE seconds.\n\nOptions:\n  --dry-run              Print shutdown.exe commands instead of executing them\n  --stable N             Idle seconds before shutdown (default: 600)\n  --countdown N          shutdown.exe /t countdown seconds (default: 60, min: 30)\n  --poll N               Poll interval seconds (default: 30)\n  --exclude-session ID   Exclude an OpenCode session ID (repeatable; env\n                         WATCHMAN_EXCLUDE_SESSIONS provides initial values)\n  --once                 Read-only single probe report, then exit\n  -h, --help             Show this help and exit\n"
+
+pub fn options_default() -> Options {
+    Options {
+        stable_s: 600,
+        countdown_s: 60,
+        poll_s: 30,
+        dry_run: false,
+        once: false,
+        exclude_sessions: Vec.new(),
+    }
+}
+
+fn parse_pos_int(s: str) -> Option<u64> {
+    let t = std.text.trim(s)
+    if t.len() == 0 {
+        return .None
+    }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = std.text.byte(t, i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        v = v * 10 + (b - 48).to_u64()
+        if v > 999_999_999u64 {
+            // 上限 999,999,999 秒，避免换算纳秒溢出 u64。
+            return .None
+        }
+        i = i + 1
+    }
+    if v == 0 { .None } else { .Some(v) }
+}
+
+fn split_excludes(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let parts = std.text.split(raw, ",")
+    for p in parts {
+        let t = std.text.trim(p)
+        if t.len() > 0 {
+            out.push(t)
+        }
+    }
+    out
+}
+
+pub fn session_id_safe(id: str) -> bool {
+    if id.len() == 0 || id.len() > 200 {
+        return false
+    }
+    let i: u64 = 0
+    while i < id.len() {
+        let b = std.text.byte(id, i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45
+        if !ok {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn validate_exclude(raw: str) -> Result<str, str> {
+    let id = std.text.trim(raw)
+    if !session_id_safe(id) {
+        return .Err("invalid --exclude-session value (allowed: letters, digits, '_' and '-'): '$id'")
+    }
+    .Ok(id)
+}
+
+pub fn parse_args(args: Vec<str>, env_excludes: str) -> CliOutcome {
+    let opts = options_default()
+    let initial = split_excludes(env_excludes)
+    for e in move initial {
+        if !session_id_safe(e) {
+            return .Error("invalid WATCHMAN_EXCLUDE_SESSIONS value (allowed: letters, digits, '_' and '-'): '$e'")
+        }
+        opts.exclude_sessions.push(e)
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]  // borrowed from args
+        if a == "-h" || a == "--help" {
+            return .Help
+        } else if a == "--dry-run" {
+            opts.dry_run = true
+        } else if a == "--once" {
+            opts.once = true
+        } else if a == "--stable" || a == "--countdown" || a == "--poll" || a == "--exclude-session" {
+            let opt_name = a.clone()
+            if i + 1 >= args.len() {
+                return .Error("ERROR: $opt_name requires an argument")
+            }
+            let next = args[i + 1]
+            if next.len() == 0 || std.text.starts_with(next, "-") {
+                return .Error("ERROR: $opt_name requires an argument, got: '$next'")
+            }
+            i = i + 1
+            if opt_name == "--exclude-session" {
+                match validate_exclude(next) {
+                    .Ok(id) => opts.exclude_sessions.push(id),
+                    .Err(e) => return .Error(e),
+                }
+            } else {
+                let val = parse_pos_int(next)
+                match val {
+                    .None => return .Error("ERROR: $opt_name must be a positive integer, got: '$next'"),
+                    .Some(n) => {
+                        if opt_name == "--stable" { opts.stable_s = n }
+                        else if opt_name == "--countdown" { opts.countdown_s = n }
+                        else { opts.poll_s = n }
+                    },
+                }
+            }
+        } else if std.text.starts_with(a, "--stable=") || std.text.starts_with(a, "--countdown=") || std.text.starts_with(a, "--poll=") || std.text.starts_with(a, "--exclude-session=") {
+            let eq = std.text.find(a, "=") ?? 0
+            let name = a[0..eq]
+            let val = a[eq + 1..a.len()]
+            if name == "--exclude-session" {
+                let trimmed = std.text.trim(val)
+                if trimmed.len() == 0 {
+                    return .Error("ERROR: --exclude-session requires an argument")
+                }
+                match validate_exclude(trimmed) {
+                    .Ok(id) => opts.exclude_sessions.push(id),
+                    .Err(e) => return .Error(e),
+                }
+            } else if val.len() == 0 {
+                return .Error("ERROR: $name requires an argument")
+            } else {
+                let parsed = parse_pos_int(val)
+                match parsed {
+                    .None => return .Error("ERROR: $name must be a positive integer, got: '$val'"),
+                    .Some(n) => {
+                        if name == "--stable" { opts.stable_s = n }
+                        else if name == "--countdown" { opts.countdown_s = n }
+                        else { opts.poll_s = n }
+                    },
+                }
+            }
+        } else if std.text.starts_with(a, "-") {
+            return .Error("ERROR: unknown option: $a")
+        } else {
+            return .Error("ERROR: unexpected argument: $a")
+        }
+        i = i + 1
+    }
+    // 倒计时必须覆盖：一轮完整探测预算(20s) + 倒计时轮询(5s) + 取消预留(2.5s) + 余量。
+    if opts.countdown_s < MIN_COUNTDOWN_S {
+        return .Error("ERROR: --countdown must be >= ${MIN_COUNTDOWN_S} (probe budget 20s + poll 5s + cancel reserve 2.5s + margin)")
+    }
+    .Run(opts)
+}

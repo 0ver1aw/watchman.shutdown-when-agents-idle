@@ -1,0 +1,214 @@
+namespace watchman
+
+// 有限状态模型（供 pkg/verify 穷举检查安全不变量 1-4）。
+// 与 runtime engine 独立：engine 管纳秒/墙钟，这里把时间抽象为 Tick 计数。
+// 若是模型 bug 或真实状态机缺陷，check() 产出 Custom FailureId 并由 verify 报 Violated。
+
+pub const M_STABLE_TICKS: u8 = 2
+pub const M_COUNTDOWN_TICKS: u8 = 2
+
+@derive(Eq, Hash, Copy)
+pub enum MSrc {
+    Idle,
+    Active,
+    Unknown,
+}
+
+@derive(Eq, Hash, Copy)
+pub enum MPhase {
+    Unarmed,
+    Monitoring,
+    CountingDown,
+}
+
+@derive(Eq, Hash, Copy)
+pub enum ModelAction {
+    Observe { which: u8, next: MSrc },
+    Tick,
+}
+
+@derive(Eq, Hash, Copy)
+pub struct ModelState {
+    pub s0: MSrc,
+    pub s1: MSrc,
+    pub s2: MSrc,
+    pub phase: MPhase,
+    pub ever_armed: bool,
+    pub idle_ticks: u8,
+    pub countdown_ticks: u8,
+    pub just_cancelled: bool,
+    pub just_reset: bool,
+}
+
+@derive(Copy)
+pub struct WatchModel {}
+
+priv fn model_src_at(st: ModelState, which: u8) -> MSrc {
+    if which == 0 { st.s0 }
+    else if which == 1 { st.s1 }
+    else { st.s2 }
+}
+
+priv fn model_set_src(st: ModelState, which: u8, next: MSrc) -> ModelState {
+    let base = st
+    if which == 0 {
+        ModelState { s0: next, ..base }
+    } else if which == 1 {
+        ModelState { s1: next, ..base }
+    } else {
+        ModelState { s2: next, ..base }
+    }
+}
+
+priv fn model_all_idle(st: ModelState) -> bool {
+    st.s0 is .Idle && st.s1 is .Idle && st.s2 is .Idle
+}
+
+priv fn model_observe(st: ModelState, which: u8, next: MSrc) -> ModelState {
+    let was_counting = st.phase is .CountingDown
+    let n = model_set_src(st, which, next)
+    n.just_cancelled = false
+    n.just_reset = false
+    if next is .Active {
+        // 首次 Active 武装；倒计时内 Active 取消并重计 idle。
+        n.ever_armed = true
+        n.phase = .Monitoring
+        n.idle_ticks = 0
+        n.countdown_ticks = 0
+        if was_counting {
+            n.just_cancelled = true
+        }
+    } else if next is .Unknown {
+        if !(n.phase is .Unarmed) {
+            n.phase = .Monitoring
+            if was_counting {
+                // 倒计时内 unknown：取消并重计完整稳定期。
+                n.idle_ticks = 0
+                n.countdown_ticks = 0
+                n.just_cancelled = true
+            } else {
+                // 监视中 unknown：暂停（保留已累计 idle_ticks，不累计新 tick）。
+                n.countdown_ticks = 0
+            }
+        }
+    } else {
+        // Idle 观察本身不累计时间（Tick 累计）；不改 idle_ticks。
+    }
+    n
+}
+
+priv fn model_tick(st: ModelState) -> ModelState {
+    let n = st
+    n.just_cancelled = false
+    n.just_reset = false
+    if n.phase is .Unarmed {
+        // 未 arm 永不累计 idle、永不排程
+    } else if n.phase is .Monitoring {
+        if model_all_idle(n) {
+            let next = n.idle_ticks + 1
+            if next >= M_STABLE_TICKS {
+                n.phase = .CountingDown
+                n.idle_ticks = 0
+                n.countdown_ticks = 0
+            } else {
+                n.idle_ticks = next
+            }
+        }
+    } else {
+        // CountingDown：不变量保证 sources 全 Idle。
+        let next = n.countdown_ticks + 1
+        if next >= M_COUNTDOWN_TICKS {
+            // 倒计时走完仍存活：重置 idle 重新监视。
+            n.phase = .Monitoring
+            n.countdown_ticks = 0
+            n.idle_ticks = 0
+            n.just_reset = true
+        } else {
+            n.countdown_ticks = next
+        }
+    }
+    n
+}
+
+impl verify.Model<ModelState, ModelAction> for WatchModel {
+    fn init(_m: Self, mut out: Vec<ModelState>) {
+        out.push(ModelState {
+            s0: .Idle,
+            s1: .Idle,
+            s2: .Idle,
+            phase: .Unarmed,
+            ever_armed: false,
+            idle_ticks: 0,
+            countdown_ticks: 0,
+            just_cancelled: false,
+            just_reset: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: ModelState, mut out: Vec<ModelAction>) {
+        let which: u8 = 0
+        while which < 3 {
+            out.push(ModelAction.Observe { which: which, next: .Active })
+            out.push(ModelAction.Observe { which: which, next: .Idle })
+            out.push(ModelAction.Observe { which: which, next: .Unknown })
+            which = which + 1
+        }
+        out.push(ModelAction.Tick)
+    }
+
+    fn step(_m: Self, s: ModelState, a: ModelAction) -> Option<ModelState> {
+        match a {
+            .Observe { which, next } => .Some(model_observe(s, which, next)),
+            .Tick => .Some(model_tick(s)),
+        }
+    }
+
+    fn check(_m: Self, s: ModelState, mut broken: Vec<verify.FailureId>) {
+        // 不变量 1：未 arm 绝不排程关机。
+        if s.phase is .CountingDown && !s.ever_armed {
+            broken.push(verify.FailureId.invariant(
+                "inv1_no_schedule_before_arm",
+                .Custom("scheduled_without_arm"),
+            ))
+        }
+        // 不变量 2：任一源 active 或 unknown 时绝不排程关机。
+        if s.phase is .CountingDown && !model_all_idle(s) {
+            broken.push(verify.FailureId.invariant(
+                "inv2_no_schedule_while_non_idle",
+                .Custom("scheduled_with_non_idle_source"),
+            ))
+        }
+        // 不变量 3：倒计时内任一源变 active/unknown 必取消并回到监视。
+        if s.just_cancelled && !(s.phase is .Monitoring && !model_all_idle(s) && s.countdown_ticks == 0) {
+            broken.push(verify.FailureId.invariant(
+                "inv3_cancel_on_non_idle",
+                .Custom("cancel_transition_missing"),
+            ))
+        }
+        // 不变量 4：倒计时自然走完仍存活则重置 idle 重新监视。
+        if s.just_reset && !(s.phase is .Monitoring && s.idle_ticks == 0 && s.ever_armed) {
+            broken.push(verify.FailureId.invariant(
+                "inv4_reset_idle_after_countdown",
+                .Custom("reset_transition_missing"),
+            ))
+        }
+        // 不变量 3 强化：离开倒计时（Monitoring）必须清 countdown_ticks；
+        // active 必须清 idle_ticks；unknown 暂停不推进；Unarmed 永远无计时/无 flag。
+        if s.phase is .Monitoring && s.countdown_ticks != 0 {
+            broken.push(verify.FailureId.invariant("inv3_countdown_cleared", .Custom("monitoring_with_countdown_ticks")))
+        }
+        if (s.s0 is .Active || s.s1 is .Active || s.s2 is .Active) && s.idle_ticks != 0 {
+            broken.push(verify.FailureId.invariant("inv3_active_resets_idle", .Custom("active_with_idle_ticks")))
+        }
+        if s.phase is .Unarmed && (s.ever_armed || s.idle_ticks != 0 || s.countdown_ticks != 0 || s.just_cancelled || s.just_reset) {
+            broken.push(verify.FailureId.invariant("inv1_unarmed_clean", .Custom("unarmed_with_timer_or_flag")))
+        }
+        if s.phase is .CountingDown && s.idle_ticks != 0 {
+            broken.push(verify.FailureId.invariant("inv2_countdown_clean", .Custom("counting_with_idle_ticks")))
+        }
+        // 额外探测：计数范围不越界。
+        if s.phase is .CountingDown && s.countdown_ticks > M_COUNTDOWN_TICKS {
+            broken.push(verify.FailureId.invariant("inv_countdown_bound", .Custom("countdown_ticks_overflow")))
+        }
+    }
+}

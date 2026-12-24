@@ -1,0 +1,544 @@
+namespace watchman
+
+// 空闲关机监控：监控 OpenCode、agy CLI 与 Antigravity 桌面端活动，支持 --once 只读探针。
+// 入口：blood build；用法见 README。
+
+// 取消命令重试次数（含首次）与倒计时安全边界。
+const CANCEL_ATTEMPTS: u64 = 2
+// 截止前为 /a 预留：/a 单次硬上界 1.6s（GNU timeout 1s + kill-after 0.5s，外层 Process 1.6s 兜底）。
+const CANCEL_CMD_TIMEOUT_S: u64 = 1
+const CANCEL_KILL_AFTER: str = "0.5"
+const CANCEL_OUTER_TIMEOUT_NS: u64 = 1_600_000_000
+const CANCEL_RESERVE_NS: u64 = 2_500_000_000
+const COUNTDOWN_POLL_NS: u64 = 5_000_000_000
+// 倒计时末段缩短轮询间隔，尽量延后最后一次探测。
+const FINAL_POLL_WINDOW_NS: u64 = 10_000_000_000
+const FINAL_POLL_NS: u64 = 1_000_000_000
+// 启动倒计时探测至少需要的最小预算（GNU timeout 整秒向下取整）。
+const MIN_COUNTDOWN_PROBE_NS: u64 = 1_000_000_000
+
+fn log_line(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$msg\n") ?? ()
+}
+
+fn env_str(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.len() > 0 { v } else { fallback.clone() },
+        .None => fallback.clone(),
+    }
+}
+
+fn exists_any(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) ?? false
+}
+
+fn pick_bin(env_name: str, candidates: Vec<str>, fallback: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var(env_name) {
+        .Some(v) => {
+            if v.len() > 0 {
+                return v
+            }
+        },
+        .None => {},
+    }
+    let chosen = fallback.clone()
+    let found = false
+    for c in candidates {
+        if !found && exists_any(c) {
+            chosen = c.clone()
+            found = true
+        }
+    }
+    chosen
+}
+
+fn resolve_paths() -> RuntimePaths needs { std.sys.Env, std.sys.Fs } {
+    let home = env_str("HOME", "")
+    let oc_cands: Vec<str> = Vec.new()
+    if home.len() > 0 {
+        oc_cands.push(std.path.join(home, ".local/bin/opencode2"))
+    }
+    oc_cands.push("/usr/local/bin/opencode2")
+    let opencode2 = pick_bin("WATCHMAN_OPENCODE2_BIN", oc_cands, "opencode2")
+
+    let agy_cands: Vec<str> = Vec.new()
+    if home.len() > 0 {
+        agy_cands.push(std.path.join(home, ".local/bin/agy"))
+    }
+    agy_cands.push("/usr/local/bin/agy")
+    let agy = pick_bin("WATCHMAN_AGY_BIN", agy_cands, "agy")
+
+    let ant_default = if home.len() > 0 { std.path.join(home, ".gemini/antigravity/brain") } else { "" }
+    let ant_brain = env_str("WATCHMAN_ANTIGRAVITY_BRAIN", ant_default)
+    let lock_path = env_str("WATCHMAN_LOCK_FILE", "/tmp/watchman.lock")
+    let state_path = env_str("WATCHMAN_STATE_FILE", "/tmp/watchman.state")
+
+    let sd_cands: Vec<str> = Vec.new()
+    sd_cands.push("/mnt/c/Windows/System32/shutdown.exe")
+    let shutdown_exe = pick_bin("WATCHMAN_SHUTDOWN_EXE", sd_cands, "shutdown.exe")
+
+    let pgrep_cands: Vec<str> = Vec.new()
+    pgrep_cands.push("/usr/bin/pgrep")
+    pgrep_cands.push("/bin/pgrep")
+    let pgrep = pick_bin("WATCHMAN_PGREP_BIN", pgrep_cands, "pgrep")
+
+    let to_cands: Vec<str> = Vec.new()
+    to_cands.push("/usr/bin/timeout")
+    to_cands.push("/bin/timeout")
+    let timeout_bin = pick_bin("WATCHMAN_TIMEOUT_BIN", to_cands, "timeout")
+
+    RuntimePaths {
+        opencode2: opencode2,
+        agy: agy,
+        ant_brain: ant_brain,
+        lock_path: lock_path,
+        state_path: state_path,
+        shutdown_exe: shutdown_exe,
+        pgrep: pgrep,
+        timeout_bin: timeout_bin,
+    }
+}
+
+fn state_payload(countdown_s: u64) -> str needs { std.sys.Clock, std.sys.Process } {
+    let b = std.text.Builder.new()
+    b.push_str("pid=${std.sys.Process.pid()}\n")
+    let wall_ns = std.sys.Clock.wall().ns
+    let now_s = if wall_ns > 0 { wall_ns.to_u64() / 1_000_000_000u64 } else { 0 }
+    let deadline = now_s + countdown_s
+    b.push_str("scheduled_at=${now_s}\n")
+    b.push_str("deadline=${deadline}\n")
+    b.push_str("countdown=${countdown_s}\n")
+    b.to_str()
+}
+
+fn write_state(opts: Options, paths: RuntimePaths) -> bool needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    if opts.dry_run {
+        return true
+    }
+    let payload = state_payload(opts.countdown_s)
+    try {
+        std.sys.Fs.write_atomic(paths.state_path, payload)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            log_line("ERROR: 无法写入状态文件: ${paths.state_path}，拒绝排程")
+            false
+        },
+    }
+}
+
+fn clear_state(opts: Options, paths: RuntimePaths) needs { std.sys.Fs } {
+    if opts.dry_run {
+        return
+    }
+    let _ = std.sys.Fs.remove(paths.state_path) ?? ()
+}
+
+fn shutdown_command(opts: Options, paths: RuntimePaths, action: str) -> CmdObservation needs { std.sys.Process } {
+    if action == "cancel" {
+        let cancel_args: Vec<str> = Vec.new()
+        cancel_args.push("/a")
+        return run_capture_limits(
+            paths.timeout_bin,
+            paths.shutdown_exe,
+            cancel_args,
+            CANCEL_CMD_TIMEOUT_S,
+            CANCEL_KILL_AFTER,
+            CANCEL_OUTER_TIMEOUT_NS,
+        )
+    }
+    let args: Vec<str> = Vec.new()
+    args.push("/s")
+    args.push("/t")
+    let cd = "${opts.countdown_s}"
+    args.push(cd)
+    run_capture(paths.timeout_bin, paths.shutdown_exe, args, 15)
+}
+
+// WSL 将 Windows 退出码截断为 mod 256：1190 -> 166, 1116 -> 92。
+pub fn is_already_scheduled_code(code: i32) -> bool {
+    code == 1190 || code == 166 || code == 1116 || code == 92
+}
+
+// 1116/92 = ERROR_NO_SHUTDOWN_IN_PROGRESS：没有待执行的排程。
+pub fn is_no_schedule_code(code: i32) -> bool {
+    code == 1116 || code == 92
+}
+
+// /a 已确认无残留排程：成功或明确无排程在进行。
+pub fn cancel_confirmed(obs: CmdObservation) -> bool {
+    cmd_ok(obs) || (obs.ran && !obs.timed_out && is_no_schedule_code(obs.exit_code))
+}
+
+pub fn shutdown_fail_message(code: i32, timed_out: bool) -> str {
+    if is_already_scheduled_code(code) {
+        "ERROR: shutdown already scheduled（可能已有另一个实例）"
+    } else if timed_out {
+        "ERROR: shutdown.exe 超时"
+    } else {
+        "ERROR: shutdown.exe /s 失败(exit $code)"
+    }
+}
+
+fn cancel_with_retry(opts: Options, paths: RuntimePaths, attempts: u64) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let attempt: u64 = 0
+    let confirmed = false
+    while attempt < attempts && !confirmed {
+        let obs = shutdown_command(opts, paths, "cancel")
+        if cancel_confirmed(obs) {
+            confirmed = true
+        } else {
+            log_line("WARNING: shutdown.exe /a 失败/超时(exit ${obs.exit_code})，未能确认取消（第 ${attempt + 1}/${attempts} 次）")
+        }
+        attempt = attempt + 1
+    }
+    confirmed
+}
+
+fn do_shutdown_schedule(opts: Options, paths: RuntimePaths) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    let cmd_text = "${paths.shutdown_exe} /s /t ${opts.countdown_s}"
+    if opts.dry_run {
+        log_line("DRY-RUN: would execute: $cmd_text")
+        return 0
+    }
+    if !write_state(opts, paths) {
+        return 1
+    }
+    log_line("executing: $cmd_text")
+    let obs = shutdown_command(opts, paths, "schedule")
+    if cmd_ok(obs) {
+        return 0
+    }
+    log_line(shutdown_fail_message(obs.exit_code, obs.timed_out))
+    if obs.ran && !obs.timed_out && is_already_scheduled_code(obs.exit_code) {
+        // 明确不是本实例创建的排程：不调用 /a，避免误取消其他实例的排程。
+        clear_state(opts, paths)
+        return 1
+    }
+    // 超时/异常退出：Windows 侧可能已接受 /s，先尝试 /a 确认无残留排程。
+    if cancel_with_retry(opts, paths, CANCEL_ATTEMPTS) {
+        clear_state(opts, paths)
+        log_line("WARNING: /s 失败后已确认无排程残留，清理状态")
+    } else {
+        log_line("ERROR: /s 失败后 /a 未能确认取消，保留状态文件以便重启恢复")
+    }
+    1
+}
+
+fn do_shutdown_cancel(opts: Options, paths: RuntimePaths, attempts: u64) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let cmd_text = "${paths.shutdown_exe} /a"
+    if opts.dry_run {
+        log_line("DRY-RUN: would execute: $cmd_text")
+        clear_state(opts, paths)
+        log_line("shutdown cancelled")
+        return true
+    }
+    log_line("executing: $cmd_text")
+    if cancel_with_retry(opts, paths, attempts) {
+        clear_state(opts, paths)
+        log_line("shutdown cancelled")
+        return true
+    }
+    log_line("ERROR: shutdown.exe /a 未能确认取消，保留状态文件以便重启恢复")
+    false
+}
+
+fn recover_unfinished_state(opts: Options, paths: RuntimePaths) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    if !exists_any(paths.state_path) {
+        return true
+    }
+    log_line("WARNING: recovering unfinished shutdown state from ${paths.state_path}")
+    if opts.dry_run {
+        log_line("DRY-RUN: would execute: ${paths.shutdown_exe} /a")
+        clear_state(opts, paths)
+        return true
+    }
+    log_line("executing: ${paths.shutdown_exe} /a")
+    if cancel_with_retry(opts, paths, CANCEL_ATTEMPTS) {
+        clear_state(opts, paths)
+        return true
+    }
+    log_line("ERROR: 恢复阶段 shutdown.exe /a 未能确认取消，保留状态文件")
+    false
+}
+
+fn format_probe_line(r: SourceReport) -> str {
+    "${source_label(r.source)}: ${status_label(r.status)} - ${r.reason}"
+}
+
+fn run_once(opts: Options, paths: RuntimePaths) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let snap = probe_all(opts, paths)
+    for r in move snap.reports {
+        log_line(format_probe_line(r))
+    }
+    let agg = snap.aggregate
+    log_line("aggregate: ${status_label(agg)}")
+    match agg {
+        .Idle => 0,
+        .Active => 1,
+        .Unknown => 2,
+    }
+}
+
+fn check_pending_signal(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> needs { std.sys.Signals } {
+    try { std.sys.Signals.try_recv(w)? } catch {
+        // 读取信号失败按终止请求处理（fail-closed）。
+        std.sys.IoError { .. } => Option.Some(std.sys.Signal.Term),
+    }
+}
+
+fn sleep_for(w: std.sys.SignalWatcher, ns: u64) -> Option<std.sys.Signal> needs { std.sys.Signals, std.sys.Clock } {
+    if ns == 0 {
+        return check_pending_signal(w)
+    }
+    let deadline = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < deadline {
+        let left = deadline - std.sys.Clock.now()
+        let waited = try { std.sys.Signals.wait(w, Option.Some(left))? } catch {
+            std.sys.IoError { .. } => return Option.Some(std.sys.Signal.Term),
+        }
+        match waited {
+            .Some(sig) => return Option.Some(sig),
+            .None => {},
+        }
+    }
+    check_pending_signal(w)
+}
+
+fn signal_name(sig: std.sys.Signal) -> str {
+    match sig {
+        .Int => "INT",
+        .Term => "TERM",
+        .Hup => "HUP",
+        .Quit => "QUIT",
+        .Usr1 => "USR1",
+        .Usr2 => "USR2",
+    }
+}
+
+fn handle_signal_exit(
+    sig: std.sys.Signal,
+    eng: EngineState,
+    opts: Options,
+    paths: RuntimePaths,
+) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    log_line("signal ${signal_name(sig)} received, exiting")
+    if eng.phase is .CountingDown {
+        log_line("cancelling scheduled shutdown before exit")
+        // 距截止够远才允许重试；临近截止只做单次有界 /a，不再叠加耗时。
+        let rem_ns = countdown_remaining_ns(eng, std.sys.Clock.now())
+        let attempts = if rem_ns > 4_000_000_000u64 { CANCEL_ATTEMPTS } else { 1 }
+        if !do_shutdown_cancel(opts, paths, attempts) {
+            return 1
+        }
+    }
+    0
+}
+
+fn log_snapshot(snap: ProbeSnapshot) needs { std.sys.Stdio } {
+    log_line("probe: opencode=${status_label(snap.reports[0].status)} agy=${status_label(snap.reports[1].status)} antigravity=${status_label(snap.reports[2].status)} aggregate=${status_label(snap.aggregate)}")
+}
+
+fn monitor_body(
+    w: std.sys.SignalWatcher,
+    opts: Options,
+    paths: RuntimePaths,
+) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+    let excl_text = if opts.exclude_sessions.len() == 0 { "none" } else { "configured" }
+    log_line("watchman-blood started (poll=${opts.poll_s}s stable=${opts.stable_s}s countdown=${opts.countdown_s}s dry_run=${opts.dry_run})")
+    log_line("exclude sessions: $excl_text")
+    if opts.dry_run {
+        log_line("DRY-RUN mode: shutdown.exe commands will be printed, not executed")
+    }
+    if !recover_unfinished_state(opts, paths) {
+        return 1
+    }
+
+    let eng = engine_new()
+    let running = true
+    let exit_code: u8 = 0
+    while running {
+        let pre_now = std.sys.Clock.now()
+        let counting = eng.phase is .CountingDown
+        let reserve_wait = if counting {
+            let dl = eng.countdown_deadline_ns
+            let cutoff = if dl > CANCEL_RESERVE_NS { dl - CANCEL_RESERVE_NS } else { 0 }
+            pre_now + MIN_COUNTDOWN_PROBE_NS > cutoff
+        } else {
+            false
+        }
+        let agg = if reserve_wait {
+            // 倒计时最后 CANCEL_RESERVE_NS（5s）预留取消窗口：不再发起新探测，
+            // 等待到期；此前每轮探测预算都保证在预留窗口开始前结束。等待期间
+            // 收到信号仍立即 /a 取消。
+            let dl = eng.countdown_deadline_ns
+            let rem = if dl > pre_now { dl - pre_now } else { 0 }
+            log_line("countdown reserve window: no new probe, waiting ${rem / 1_000_000u64}ms to deadline")
+            match sleep_for(w, rem) {
+                .Some(sig) => return handle_signal_exit(sig, eng, opts, paths),
+                .None => {},
+            }
+            Status.Idle
+        } else {
+            let budget_end = pre_now + PROBE_BUDGET_NS
+            let hard = if counting {
+                let dl = eng.countdown_deadline_ns
+                let cutoff = if dl > CANCEL_RESERVE_NS { dl - CANCEL_RESERVE_NS } else { 0 }
+                if cutoff < budget_end { cutoff } else { budget_end }
+            } else {
+                budget_end
+            }
+            let snap = probe_all_until(opts, paths, hard)
+            // 探测阻塞期间到达的信号在进入状态机前处理，避免先排程再取消。
+            match check_pending_signal(w) {
+                .Some(sig) => return handle_signal_exit(sig, eng, opts, paths),
+                .None => {},
+            }
+            log_snapshot(snap)
+            snap.aggregate
+        }
+        let now = std.sys.Clock.now()
+        let step = engine_step(eng, now, agg, opts.stable_s * 1_000_000_000u64, opts.countdown_s * 1_000_000_000u64)
+        eng = step.state
+        match step.action {
+            .Schedule => {
+                log_line("idle >= STABLE=${opts.stable_s}s, scheduling shutdown")
+                let code = do_shutdown_schedule(opts, paths)
+                if code != 0 {
+                    exit_code = code
+                    running = false
+                    break
+                }
+                log_line("triggered shutdown, countdown ${opts.countdown_s}s")
+            },
+            .Cancel => {
+                if agg is .Active {
+                    log_line("activity resumed during countdown, cancelling shutdown")
+                } else {
+                    log_line("activity unknown during countdown, cancelling shutdown")
+                }
+                // 倒计时内取消只剩预留窗口余量：单次有界 /a（≤1.6s）不再重试。
+                if !do_shutdown_cancel(opts, paths, 1) {
+                    exit_code = 1
+                    running = false
+                    break
+                }
+            },
+            .CountdownComplete => {
+                // 自然走完：不再取消，等 Windows 执行关机；先清待取消状态。
+                clear_state(opts, paths)
+                if opts.dry_run {
+                    log_line("DRY-RUN: countdown finished, would wait 90s for Windows to shut down (skipped)")
+                } else {
+                    log_line("shutdown countdown finished, waiting 90s for Windows to shut down")
+                    match sleep_for(w, 90_000_000_000u64) {
+                        .Some(sig) => return handle_signal_exit(sig, eng, opts, paths),
+                        .None => {},
+                    }
+                }
+                log_line("WARNING: 90s 后仍存活，Windows 未关机；重置 idle 重新监视")
+                let now2 = std.sys.Clock.now()
+                eng = engine_reset_idle_after_wait(eng, now2)
+            },
+            .None => {},
+        }
+        if !running {
+            break
+        }
+        match check_pending_signal(w) {
+            .Some(sig) => return handle_signal_exit(sig, eng, opts, paths),
+            .None => {},
+        }
+        let now2 = std.sys.Clock.now()
+        let wait_ns = if eng.phase is .CountingDown {
+            let dl = eng.countdown_deadline_ns
+            let cutoff = if dl > CANCEL_RESERVE_NS { dl - CANCEL_RESERVE_NS } else { 0 }
+            let room = if cutoff > now2 { cutoff - now2 } else { 0 }
+            if room > MIN_COUNTDOWN_PROBE_NS {
+                // 保证睡着后仍至少留 MIN_COUNTDOWN_PROBE_NS 的探测预算在预留窗口前。
+                let budget_room = room - MIN_COUNTDOWN_PROBE_NS
+                let rem_now = if dl > now2 { dl - now2 } else { 0 }
+                let poll = if rem_now <= FINAL_POLL_WINDOW_NS { FINAL_POLL_NS } else { COUNTDOWN_POLL_NS }
+                if budget_room < poll { budget_room } else { poll }
+            } else {
+                // 已进入/逼近预留窗口：直接等到截止，下一轮 reserve_wait 完成倒计时。
+                let rem = countdown_remaining_ns(eng, now2)
+                if rem == 0 { 1_000_000u64 } else { rem }
+            }
+        } else {
+            opts.poll_s * 1_000_000_000u64
+        }
+        match sleep_for(w, wait_ns) {
+            .Some(sig) => return handle_signal_exit(sig, eng, opts, paths),
+            .None => {},
+        }
+    }
+    exit_code
+}
+
+fn run_with_lock(opts: Options, paths: RuntimePaths) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+    let fd = try { std.sys.Fs.open(paths.lock_path, .ReadWriteCreate)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("ERROR: cannot open lock ${paths.lock_path}: $kind")
+            return 1
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("ERROR: another watchman instance is running")
+            return 1
+        },
+    }
+    let sigs: Vec<std.sys.Signal> = Vec.new()
+    sigs.push(.Int)
+    sigs.push(.Term)
+    sigs.push(.Hup)
+    let w = try { std.sys.Signals.open(sigs)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("ERROR: cannot open signal watcher")
+            return 1
+        },
+    }
+    let code = monitor_body(w, opts, paths)
+    let _ = try { std.sys.Signals.close(move w)? } catch {
+        std.sys.IoError { .. } => log_line("WARNING: signal watcher close failed"),
+    }
+    code
+}
+
+pub fn main() needs { std.sys.Host } {
+    let argv = std.os.args()
+    let env_ex = env_str("WATCHMAN_EXCLUDE_SESSIONS", "")
+    // std.os.args() 已排除程序名。
+    let rest: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < argv.len() {
+        rest.push(argv[i].clone())
+        i = i + 1
+    }
+    match parse_args(rest, env_ex) {
+        .Help => {
+            std.sys.Stdio.write_out(USAGE) ?? ()
+        },
+        .Error(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            std.sys.Stdio.eprintln(USAGE)
+            std.sys.Process.exit(1)
+        },
+        .Run(opts) => {
+            let paths = resolve_paths()
+            if opts.once {
+                let code = run_once(opts, paths)
+                if code != 0 {
+                    std.sys.Process.exit(code)
+                }
+            } else {
+                let code = run_with_lock(opts, paths)
+                if code != 0 {
+                    std.sys.Process.exit(code)
+                }
+            }
+        },
+    }
+}

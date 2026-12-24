@@ -1,0 +1,230 @@
+namespace watchman
+
+fn test_paths(brain: str) -> RuntimePaths {
+    RuntimePaths {
+        opencode2: "/usr/bin/opencode2",
+        agy: "/usr/bin/agy",
+        ant_brain: brain.clone(),
+        lock_path: "/watchman-test.lock",
+        state_path: "/watchman-test.state",
+        shutdown_exe: "/mnt/c/Windows/System32/shutdown.exe",
+        pgrep: "/usr/bin/pgrep",
+        timeout_bin: "/usr/bin/timeout",
+    }
+}
+
+test "transcript tail parser reads last complete record" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/t1.jsonl", "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\"}\n{\"type\":\"GENERIC\",\"status\":\"RUNNING\"}\n")?
+        let e1 = read_transcript_on_fs("/t1.jsonl", "c1", 123)
+        assert e1.read_ok && e1.last_status == "RUNNING" && e1.id == "c1"
+        assert e1.now_wall_ns == 123
+
+        // 末尾半条记录（写入中、无换行）必须忽略
+        std.sys.write_text("/t2.jsonl", "{\"type\":\"GENERIC\",\"status\":\"RUNNING\"}\n{\"status\":\"DO")?
+        let e2 = read_transcript_on_fs("/t2.jsonl", "c2", 0)
+        assert e2.read_ok && e2.last_status == "RUNNING"
+
+        // 畸形完整记录 => fail-closed
+        std.sys.write_text("/t3.jsonl", "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\"}\nnot-json\n")?
+        let e3 = read_transcript_on_fs("/t3.jsonl", "c3", 0)
+        assert !e3.read_ok && e3.last_status == ""
+
+        // 空文件 => 无完整记录
+        std.sys.write_text("/t4.jsonl", "")?
+        let e4 = read_transcript_on_fs("/t4.jsonl", "c4", 0)
+        assert !e4.read_ok
+
+        // 文件不存在 => fail-closed
+        let e5 = read_transcript_on_fs("/missing.jsonl", "c5", 0)
+        assert !e5.read_ok
+    }
+}
+
+test "transcript adaptive tail grows past initial window for huge record" {
+    provide { std.sys.MemFs } {
+        // 单条记录 > ANT_TAIL_INITIAL(256 KiB)：初始尾窗会截断行首，必须自适应扩大后再解析。
+        let chunk = std.text.Builder.new()
+        let i: u64 = 0
+        while i < 1024 {
+            chunk.push_str("a")
+            i = i + 1
+        }
+        let pad = chunk.to_str()
+        let b = std.text.Builder.new()
+        b.push_str("{\"type\":\"GENERIC\",\"status\":\"RUNNING\",\"content\":\"")
+        let j: u64 = 0
+        while j < 320 {
+            b.push_str(pad)
+            j = j + 1
+        }
+        b.push_str("\"}\n")
+        let payload = b.to_str()
+        assert payload.len() > ANT_TAIL_INITIAL
+        std.sys.write_text("/huge.jsonl", payload)?
+        let e = read_transcript_on_fs("/huge.jsonl", "huge", 1)
+        assert e.read_ok && e.last_status == "RUNNING"
+    }
+}
+
+test "collect_antigravity scans only brain transcripts and fails closed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        let paths_missing = test_paths("/no-such-ant-brain")
+        let evm = collect_antigravity(paths_missing, std.sys.Clock.now() + PROBE_BUDGET_NS)
+        assert !evm.scan_ok
+        assert report_of(AntigravityProbe { ev: evm }).status is .Unknown
+
+        let base = "/ant"
+        let ts_path = "/ant/conv-1/.system_generated/logs/transcript.jsonl"
+        std.sys.Fs.make_dir_all("/ant/conv-1/.system_generated/logs")?
+        std.sys.write_text(ts_path, "{\"type\":\"GENERIC\",\"status\":\"RUNNING\"}\n")?
+        let paths = test_paths(base)
+        let ev = collect_antigravity(paths, std.sys.Clock.now() + PROBE_BUDGET_NS)
+        assert ev.scan_ok && ev.transcripts.len() == 1
+        assert ev.transcripts[0].id == "conv-1"
+        assert report_of(AntigravityProbe { ev: ev }).status is .Active
+
+        std.sys.write_text(ts_path, "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\"}\n")?
+        let ev2 = collect_antigravity(paths, std.sys.Clock.now() + PROBE_BUDGET_NS)
+        assert ev2.scan_ok && ev2.transcripts.len() == 1
+        assert ev2.transcripts[0].last_status == "DONE"
+        // MemFs mtime=0，Clock.Test 已前进 1000s > 120s 宽限 => 终态视为 idle
+        assert report_of(AntigravityProbe { ev: ev2 }).status is .Idle
+    }
+}
+
+test "shutdown dry-run prints command and has no effect" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let paths = test_paths("/ant")
+        let opts = options_default()
+        opts.dry_run = true
+        opts.countdown_s = 7
+        let code = do_shutdown_schedule(opts, paths)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(out, "DRY-RUN: would execute: /mnt/c/Windows/System32/shutdown.exe /s /t 7")
+        assert !(std.sys.Fs.exists(paths.state_path) ?? false)
+    }
+}
+
+test "shutdown schedule under Process.Test writes state and cancel clears it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let paths = test_paths("/ant")
+        let opts = options_default()
+        opts.dry_run = false
+        opts.countdown_s = 9
+        let code = do_shutdown_schedule(opts, paths)
+        assert code == 0
+        assert (std.sys.Fs.exists(paths.state_path) ?? false)
+        let state = std.sys.Fs.read_text(paths.state_path)?
+        assert std.text.contains(state, "pid=1")
+        assert std.text.contains(state, "countdown=9")
+        assert std.text.contains(state, "deadline=")
+
+        // run_capture 经 Process.Test：ran 为真但不启动任何真实进程
+        let obs = run_capture("/usr/bin/timeout", "/fake/shutdown.exe", Vec.new(), 5)
+        assert obs.ran && cmd_ok(obs)
+
+        assert do_shutdown_cancel(opts, paths, 1)
+        assert !(std.sys.Fs.exists(paths.state_path) ?? false)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(out, "shutdown cancelled")
+    }
+}
+
+test "recover unfinished state cancels and clears state" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let paths = test_paths("/ant")
+        std.sys.write_text(paths.state_path, "pid=99\ndeadline=1\ncountdown=60\n")?
+        let opts = options_default()
+        opts.dry_run = false
+        assert recover_unfinished_state(opts, paths)
+        assert !(std.sys.Fs.exists(paths.state_path) ?? false)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(out, "WARNING: recovering unfinished shutdown state")
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let paths = test_paths("/ant")
+        std.sys.write_text(paths.state_path, "pid=99\n")?
+        let opts = options_default()
+        opts.dry_run = true
+        assert recover_unfinished_state(opts, paths)
+        // dry-run 只打印取消命令，不改真实状态文件
+        assert (std.sys.Fs.exists(paths.state_path) ?? false)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.contains(out, "DRY-RUN: would execute: /mnt/c/Windows/System32/shutdown.exe /a")
+    }
+}
+
+test "probe_all is fully effect isolated under MemFs+Process.Test+Clock.Test" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+        let paths = test_paths("/missing-ant")
+        let opts = options_default()
+        let snap = probe_all(opts, paths)
+        assert snap.reports.len() == 3
+        // Process.Test 返回空 stdout => opencode/agy 畸形输出必须 unknown；antigravity 缺目录 unknown
+        assert snap.reports[0].status is .Unknown
+        assert snap.reports[1].status is .Unknown
+        assert snap.reports[2].status is .Unknown
+        assert snap.aggregate is .Unknown
+    }
+}
+
+test "signal watcher delivers injected INT under Signals.Test" {
+    provide { std.sys.Signals.Test } {
+        let sigs: Vec<std.sys.Signal> = Vec.new()
+        sigs.push(.Int)
+        sigs.push(.Term)
+        let w = std.sys.Signals.open(sigs)?
+        std.sys.Signals.Test.inject(.Int)
+        let got = check_pending_signal(w)
+        std.sys.Signals.close(move w)?
+        match got {
+            .Some(sig) => assert sig is .Int,
+            .None => assert false,
+        }
+    }
+}
+
+test "probe budget deadline fails closed without spawning" {
+    provide { std.sys.Process.Test, std.sys.Clock.Test } {
+        let args: Vec<str> = Vec.new()
+        let obs = run_capture_until("/usr/bin/timeout", "/fake", args, 10, std.sys.Clock.now())
+        assert !obs.ran && obs.timed_out
+        assert std.text.contains(obs.error, "probe budget exhausted")
+        // 剩余不足 1 整秒（GNU timeout 向下取整为 0）同样不 spawn，避免越过硬截止。
+        let obs2 = run_capture_until("/usr/bin/timeout", "/fake", args, 10, std.sys.Clock.now() + 500_000_000u64)
+        assert !obs2.ran && obs2.timed_out
+        assert std.text.contains(obs2.error, "probe budget exhausted")
+    }
+}
+
+test "write_state failure refuses scheduling and cancel classification is conservative" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let paths = test_paths("/ant")
+        paths.state_path = "/missing-dir/watchman.state"
+        let opts = options_default()
+        opts.dry_run = false
+        assert !write_state(opts, paths)
+        assert do_shutdown_schedule(opts, paths) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert !std.text.contains(out, "executing:")
+        assert std.text.contains(out, "无法写入状态文件")
+    }
+    let ok = CmdObservation { ran: true, timed_out: false, exit_code: 0, stdout: "", stderr: "", error: "" }
+    assert cmd_ok(ok) && cancel_confirmed(ok)
+    let no_dl = CmdObservation { ran: true, timed_out: false, exit_code: 92, stdout: "", stderr: "", error: "" }
+    assert cancel_confirmed(no_dl)
+    let bad = CmdObservation { ran: true, timed_out: false, exit_code: 1, stdout: "", stderr: "", error: "" }
+    assert !cancel_confirmed(bad)
+    let failed = CmdObservation { ran: false, timed_out: false, exit_code: -1, stdout: "", stderr: "", error: "spawn failed" }
+    assert !cancel_confirmed(failed)
+    let to = CmdObservation { ran: false, timed_out: true, exit_code: -1, stdout: "", stderr: "", error: "" }
+    assert !cancel_confirmed(to)
+    assert is_already_scheduled_code(1190) && is_already_scheduled_code(166) && is_already_scheduled_code(1116) && is_already_scheduled_code(92)
+    assert is_no_schedule_code(1116) && is_no_schedule_code(92) && !is_no_schedule_code(1)
+    assert std.text.contains(shutdown_fail_message(166, false), "already scheduled")
+    assert std.text.contains(shutdown_fail_message(-1, true), "超时")
+    assert std.text.contains(shutdown_fail_message(1, false), "/s 失败")
+}

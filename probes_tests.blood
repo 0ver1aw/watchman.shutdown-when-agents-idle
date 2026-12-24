@@ -1,0 +1,271 @@
+namespace watchman
+
+fn ok_cmd(out: str) -> CmdObservation {
+    CmdObservation { ran: true, timed_out: false, exit_code: 0, stdout: out.clone(), stderr: "", error: "" }
+}
+
+fn exit1_cmd(out: str) -> CmdObservation {
+    CmdObservation { ran: true, timed_out: false, exit_code: 1, stdout: out.clone(), stderr: "", error: "" }
+}
+
+fn bad_cmd() -> CmdObservation {
+    CmdObservation { ran: true, timed_out: false, exit_code: 42, stdout: "", stderr: "err", error: "" }
+}
+
+fn timeout_cmd() -> CmdObservation {
+    CmdObservation { ran: false, timed_out: true, exit_code: 124, stdout: "", stderr: "", error: "timeout" }
+}
+
+fn no_excludes() -> Vec<str> {
+    Vec.new()
+}
+
+fn no_lookups() -> Vec<SessionLookup> {
+    Vec.new()
+}
+
+fn lookup_ok(sid: str, parent: Option<str>) -> Vec<SessionLookup> {
+    let v: Vec<SessionLookup> = Vec.new()
+    v.push(SessionLookup { sid: sid.clone(), ok: true, parent: parent.clone(), error: "" })
+    v
+}
+
+fn lookup_err(sid: str) -> Vec<SessionLookup> {
+    let v: Vec<SessionLookup> = Vec.new()
+    v.push(SessionLookup { sid: sid.clone(), ok: false, parent: .None, error: "query failed" })
+    v
+}
+
+fn oc_probe(
+    active_json: str,
+    shell_json: str,
+    lookups: Vec<SessionLookup>,
+    excludes: Vec<str>,
+) -> SourceReport {
+    report_of(OpenCodeProbe {
+        ev: OpenCodeEvidence {
+            active: ok_cmd(active_json),
+            shell: ok_cmd(shell_json),
+            lookups: lookups.clone(),
+            excludes: excludes.clone(),
+        },
+    })
+}
+
+test "opencode probe active, idle, shell fallback and exclusions" {
+    let active = r#"{"data":{"ses_a":{"type":"running"}}}"#
+    let idle = r#"{"data":null}"#
+    let shell_idle = r#"{"data":[]}"#
+    let shell_run = r#"{"data":[{"id":"sh_1","status":"running"}]}"#
+
+    let r = oc_probe(active, shell_idle, lookup_ok("ses_a", .None), no_excludes())
+    assert r.source is .OpenCode && r.status is .Active
+
+    // 排除当前会话 root 后需要检查 shell 兜底：shell 也空闲才是 idle
+    let ex: Vec<str> = Vec.new()
+    ex.push("ses_a")
+    let r2 = oc_probe(active, shell_idle, lookup_ok("ses_a", .None), ex)
+    assert r2.status is .Idle
+
+    let ex2: Vec<str> = Vec.new()
+    ex2.push("ses_a")
+    let r3 = oc_probe(active, shell_run, lookup_ok("ses_a", .None), ex2)
+    assert r3.status is .Active
+
+    // 无活跃会话时 shell running => active
+    let r4 = oc_probe(idle, shell_run, no_lookups(), no_excludes())
+    assert r4.status is .Active
+    let r5 = oc_probe(idle, shell_idle, no_lookups(), no_excludes())
+    assert r5.status is .Idle
+}
+
+test "opencode parent grouping: child follows root and exclude is root based" {
+    // child -> parent root
+    let active = r#"{"data":{"ses_child":{}}}"#
+    let child_root: Vec<SessionLookup> = Vec.new()
+    child_root.push(SessionLookup { sid: "ses_child", ok: true, parent: .Some("ses_root"), error: "" })
+    child_root.push(SessionLookup { sid: "ses_root", ok: true, parent: .None, error: "" })
+    let r = oc_probe(active, r#"{"data":[]}"#, child_root, no_excludes())
+    assert r.status is .Active
+    let ex: Vec<str> = Vec.new()
+    ex.push("ses_root")
+    let r2 = oc_probe(active, r#"{"data":[]}"#, child_root, ex)
+    assert r2.status is .Idle
+    // 父链根缺 lookup 也 fail-closed unknown
+    let r_missing_root = oc_probe(active, r#"{"data":[]}"#, lookup_ok("ses_child", .Some("ses_root")), no_excludes())
+    assert r_missing_root.status is .Unknown
+
+    // 链 child -> mid -> root
+    let lookups: Vec<SessionLookup> = Vec.new()
+    lookups.push(SessionLookup { sid: "ses_child", ok: true, parent: .Some("ses_mid"), error: "" })
+    lookups.push(SessionLookup { sid: "ses_mid", ok: true, parent: .Some("ses_root"), error: "" })
+    lookups.push(SessionLookup { sid: "ses_root", ok: true, parent: .None, error: "" })
+    let r3 = oc_probe(active, r#"{"data":[]}"#, lookups, no_excludes())
+    assert r3.status is .Active
+}
+
+test "opencode probe fail-closed unknown paths" {
+    // active API failure
+    let p = report_of(OpenCodeProbe {
+        ev: OpenCodeEvidence {
+            active: bad_cmd(),
+            shell: ok_cmd(r#"{"data":[]}"#),
+            lookups: no_lookups(),
+            excludes: no_excludes(),
+        },
+    })
+    assert p.status is .Unknown
+
+    // shell API failure (no active sessions)
+    let p2 = report_of(OpenCodeProbe {
+        ev: OpenCodeEvidence {
+            active: ok_cmd(r#"{"data":null}"#),
+            shell: timeout_cmd(),
+            lookups: no_lookups(),
+            excludes: no_excludes(),
+        },
+    })
+    assert p2.status is .Unknown
+
+    // malformed active JSON
+    let p3 = oc_probe("{bad", r#"{"data":[]}"#, no_lookups(), no_excludes())
+    assert p3.status is .Unknown
+
+    // malformed shell JSON
+    let p4 = oc_probe(r#"{"data":null}"#, "not-json", no_lookups(), no_excludes())
+    assert p4.status is .Unknown
+
+    // 父链查询失败 => unknown（不假定无 parent 而误判）
+    let p5 = oc_probe(r#"{"data":{"ses_a":{}}}"#, r#"{"data":[]}"#, lookup_err("ses_a"), no_excludes())
+    assert p5.status is .Unknown
+
+    // 缺失 lookup 记录也 unknown
+    let p6 = oc_probe(r#"{"data":{"ses_a":{}}}"#, r#"{"data":[]}"#, no_lookups(), no_excludes())
+    assert p6.status is .Unknown
+
+    // self-cycle parent => unknown
+    let cyc = lookup_ok("ses_a", .Some("ses_a"))
+    let p7 = oc_probe(r#"{"data":{"ses_a":{}}}"#, r#"{"data":[]}"#, cyc, no_excludes())
+    assert p7.status is .Unknown
+}
+
+fn agy_probe(list: CmdObservation, procs: CmdObservation) -> SourceReport {
+    report_of(AgyProbe { ev: AgyEvidence { list: list.clone(), procs: procs.clone() } })
+}
+
+test "agy probe parses official STATUS and process fallback" {
+    let header = "ID                                    SIZE      MODIFIED          STATUS  TITLE\n"
+    let idle_out = "${header}abc-1  2.0 MB    2026-12-23 17:56  idle    a\n"
+    let run_out = "${header}abc-1  2.0 MB    2026-12-23 17:56  running a\n"
+    assert agy_probe(ok_cmd(idle_out), exit1_cmd("")).status is .Idle
+    assert agy_probe(ok_cmd(idle_out), ok_cmd("")).status is .Idle
+    assert agy_probe(ok_cmd(run_out), exit1_cmd("")).status is .Active
+    // 官方列表 idle 但存在活跃 agy --print 进程
+    assert agy_probe(ok_cmd(idle_out), ok_cmd("4321 /usr/bin/agy --print hi")).status is .Active
+    // 空闲常驻 agy server 不能当忙碌
+    assert agy_probe(ok_cmd(idle_out), ok_cmd("4321 /usr/bin/agy server")).status is .Idle
+    // 列表未知状态 => unknown
+    let weird = "${header}abc-1  2.0 MB    2026-12-23 17:56  stale   a\n"
+    assert agy_probe(ok_cmd(weird), ok_cmd("")).status is .Unknown
+    // list 失败 / 畸形
+    assert agy_probe(timeout_cmd(), exit1_cmd("")).status is .Unknown
+    assert agy_probe(ok_cmd("garbage"), exit1_cmd("")).status is .Unknown
+    // pgrep 超时/异常退出 => unknown
+    assert agy_probe(ok_cmd(idle_out), timeout_cmd()).status is .Unknown
+    assert agy_probe(ok_cmd(idle_out), bad_cmd()).status is .Unknown
+    // 畸形 pgrep 行 => unknown
+    assert agy_probe(ok_cmd(idle_out), ok_cmd("junk")).status is .Unknown
+}
+
+fn t_ev(id: str, ok: bool, err: str, st: str, mtime: i64, now: i64) -> TranscriptEvidence {
+    TranscriptEvidence {
+        id: id.clone(),
+        path: "/x/.system_generated/logs/transcript.jsonl",
+        read_ok: ok,
+        error: err.clone(),
+        last_status: st.clone(),
+        mtime_wall_ns: mtime,
+        now_wall_ns: now,
+    }
+}
+
+fn ant_probe(scan_ok: bool, ts: Vec<TranscriptEvidence>) -> SourceReport {
+    report_of(AntigravityProbe {
+        ev: AntigravityEvidence { scan_ok: scan_ok, scan_error: if scan_ok { "" } else { "scan failed" }, transcripts: ts.clone() },
+    })
+}
+
+test "antigravity probe uses turn status before file silence and recent write window" {
+    // 无转录 => idle
+    assert ant_probe(true, Vec.new()).status is .Idle
+    // 扫描失败 => unknown
+    assert ant_probe(false, Vec.new()).status is .Unknown
+
+    // RUNNING 即使很久没写（压缩/限流静默）也不能判 idle
+    let one: Vec<TranscriptEvidence> = Vec.new()
+    one.push(t_ev("c1", true, "", "RUNNING", 1_000, 1_000_000_000_000))
+    assert ant_probe(true, one).status is .Active
+
+    // IN_PROGRESS / PENDING 同样活跃
+    let two: Vec<TranscriptEvidence> = Vec.new()
+    two.push(t_ev("c2", true, "", "IN_PROGRESS", 1_000, 1_000_000_000_000))
+    assert ant_probe(true, two).status is .Active
+
+    // 终态 DONE + 文件长期静默 => idle
+    let three: Vec<TranscriptEvidence> = Vec.new()
+    three.push(t_ev("c3", true, "", "DONE", 1_000, 1_000_000_000_000))
+    assert ant_probe(true, three).status is .Idle
+
+    // 终态 DONE 但刚刚仍在写 => 仍判活跃（turn 状态 + 120s 宽限）
+    let four: Vec<TranscriptEvidence> = Vec.new()
+    four.push(t_ev("c4", true, "", "DONE", 999_000_000_000, 1_000_000_000_000))
+    assert ant_probe(true, four).status is .Active
+
+    // 时钟回拨/未来 mtime => 保守 active
+    let five: Vec<TranscriptEvidence> = Vec.new()
+    five.push(t_ev("c5", true, "", "DONE", 1_000_000_000_500, 1_000_000_000_000))
+    assert ant_probe(true, five).status is .Active
+
+    // 不可读/畸形/未知状态 => unknown
+    let six: Vec<TranscriptEvidence> = Vec.new()
+    six.push(t_ev("c6", false, "malformed", "", 0, 1_000_000_000_000))
+    assert ant_probe(true, six).status is .Unknown
+    let seven: Vec<TranscriptEvidence> = Vec.new()
+    seven.push(t_ev("c7", true, "", "WEIRD", 0, 1_000_000_000_000))
+    assert ant_probe(true, seven).status is .Unknown
+    // ERROR/CANCELED/INVALID 是已知非活跃终态：旧记录只作安静候选，不永久阻断本机关机
+    let e_err: Vec<TranscriptEvidence> = Vec.new()
+    e_err.push(t_ev("c8", true, "", "ERROR", 0, 1_000_000_000_000))
+    assert ant_probe(true, e_err).status is .Idle
+    let e_cancel: Vec<TranscriptEvidence> = Vec.new()
+    e_cancel.push(t_ev("c9", true, "", "CANCELED", 0, 1_000_000_000_000))
+    assert ant_probe(true, e_cancel).status is .Idle
+    let e_invalid: Vec<TranscriptEvidence> = Vec.new()
+    e_invalid.push(t_ev("c10", true, "", "INVALID", 0, 1_000_000_000_000))
+    assert ant_probe(true, e_invalid).status is .Idle
+    // 刚刚结束的 CANCELED 仍受 120s 活跃宽限约束
+    let e_cancel_recent: Vec<TranscriptEvidence> = Vec.new()
+    e_cancel_recent.push(t_ev("c11", true, "", "CANCELED", 990_000_000_000, 1_000_000_000_000))
+    assert ant_probe(true, e_cancel_recent).status is .Active
+}
+
+test "aggregate status fail-closed priority" {
+    let rs: Vec<SourceReport> = Vec.new()
+    rs.push(SourceReport { source: .OpenCode, status: .Active, reason: "" })
+    rs.push(SourceReport { source: .Agy, status: .Idle, reason: "" })
+    rs.push(SourceReport { source: .Antigravity, status: .Idle, reason: "" })
+    assert aggregate_status(rs) is .Active
+
+    let rs2: Vec<SourceReport> = Vec.new()
+    rs2.push(SourceReport { source: .OpenCode, status: .Active, reason: "" })
+    rs2.push(SourceReport { source: .Agy, status: .Unknown, reason: "" })
+    rs2.push(SourceReport { source: .Antigravity, status: .Idle, reason: "" })
+    assert aggregate_status(rs2) is .Unknown
+
+    let rs3: Vec<SourceReport> = Vec.new()
+    rs3.push(SourceReport { source: .OpenCode, status: .Idle, reason: "" })
+    rs3.push(SourceReport { source: .Agy, status: .Idle, reason: "" })
+    rs3.push(SourceReport { source: .Antigravity, status: .Idle, reason: "" })
+    assert aggregate_status(rs3) is .Idle
+    assert aggregate_status(Vec.new()) is .Unknown
+}

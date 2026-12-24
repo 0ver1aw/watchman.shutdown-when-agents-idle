@@ -1,0 +1,248 @@
+namespace watchman
+
+fn a1(x: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push(x.clone())
+    v
+}
+
+fn a2(x: str, y: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push(x.clone())
+    v.push(y.clone())
+    v
+}
+
+test "cli defaults and help" {
+    match parse_args(Vec.new(), "") {
+        .Run(o) => {
+            assert o.stable_s == 600
+            assert o.countdown_s == 60
+            assert o.poll_s == 30
+            assert !o.dry_run && !o.once
+            assert o.exclude_sessions.len() == 0
+        },
+        _ => assert false,
+    }
+    assert parse_args(a1("--help"), "") is .Help
+    match parse_args(a1("-h"), "") {
+        .Help => assert true,
+        _ => assert false,
+    }
+}
+
+test "cli parses options, equals form and env excludes" {
+    let argv: Vec<str> = Vec.new()
+    argv.push("--dry-run")
+    argv.push("--once")
+    argv.push("--stable")
+    argv.push("120")
+    argv.push("--countdown=45")
+    argv.push("--poll")
+    argv.push("7")
+    argv.push("--exclude-session")
+    argv.push("ses_root")
+    argv.push("--exclude-session=child-1")
+    match parse_args(argv, "env_a, env_b") {
+        .Run(o) => {
+            assert o.stable_s == 120 && o.countdown_s == 45 && o.poll_s == 7
+            assert o.dry_run && o.once
+            assert o.exclude_sessions.len() == 4
+            assert o.exclude_sessions[0] == "env_a"
+            assert o.exclude_sessions[1] == "env_b"
+            assert o.exclude_sessions[2] == "ses_root"
+            assert o.exclude_sessions[3] == "child-1"
+        },
+        _ => assert false,
+    }
+}
+
+test "cli accepts large valid seconds values" {
+    match parse_args(a2("--stable", "999"), "") {
+        .Run(o) => assert o.stable_s == 999,
+        _ => assert false,
+    }
+    match parse_args(a2("--countdown", "123456789"), "") {
+        .Run(o) => assert o.countdown_s == 123456789,
+        _ => assert false,
+    }
+    match parse_args(a2("--poll", "300"), "") {
+        .Run(o) => assert o.poll_s == 300,
+        _ => assert false,
+    }
+}
+
+test "cli rejects countdown below safe minimum" {
+    assert parse_args(a2("--countdown", "1"), "") is .Error { .. }
+    assert parse_args(a2("--countdown", "29"), "") is .Error { .. }
+    assert parse_args(a1("--countdown=8"), "") is .Error { .. }
+    match parse_args(a2("--countdown", "30"), "") {
+        .Run(o) => assert o.countdown_s == 30,
+        _ => assert false,
+    }
+    match parse_args(a1("--countdown=45"), "") {
+        .Run(o) => assert o.countdown_s == 45,
+        _ => assert false,
+    }
+}
+
+test "cli rejects malformed arguments fail-closed" {
+    assert parse_args(a1("--stable"), "") is .Error { .. }
+    assert parse_args(a2("--stable", "0"), "") is .Error { .. }
+    assert parse_args(a2("--stable", "1000000000"), "") is .Error { .. }
+    assert parse_args(a2("--stable", "-5"), "") is .Error { .. }
+    assert parse_args(a2("--poll", "12x"), "") is .Error { .. }
+    assert parse_args(a1("--bogus"), "") is .Error { .. }
+    assert parse_args(a1("positional"), "") is .Error { .. }
+    assert parse_args(a2("--exclude-session", "bad/id"), "") is .Error { .. }
+    assert parse_args(a1("--exclude-session="), "") is .Error { .. }
+    assert parse_args(Vec.new(), "good_id,bad id") is .Error { .. }
+    assert session_id_safe("ses_abc-123") && !session_id_safe("a b") && !session_id_safe("")
+}
+
+test "opencode active parser supports object map, array and null" {
+    match parse_opencode_active(r#"{"data":{"ses_a":{"type":"running"},"ses_b":{}}}"#) {
+        .Ok(ids) => {
+            assert ids.len() == 2
+            assert ids[0] == "ses_a" && ids[1] == "ses_b"
+        },
+        .Err(_) => assert false,
+    }
+    match parse_opencode_active(r#"{"data":["ses_str",null,{"id":"ses_obj"}]}"#) {
+        .Ok(ids) => {
+            assert ids.len() == 2
+            assert ids[0] == "ses_str" && ids[1] == "ses_obj"
+        },
+        .Err(_) => assert false,
+    }
+    assert parse_opencode_active(r#"{"data":[{"type":"running"}]}"#) is .Err { .. }
+    match parse_opencode_active(r#"{"data":{"id":"x","sessionID":"ses_alt"}}"#) {
+        .Ok(ids) => {
+            assert ids.len() == 2 && ids[0] == "id" && ids[1] == "sessionID"
+        },
+        .Err(_) => assert false,
+    }
+    match parse_opencode_active(r#"{"data":null}"#) {
+        .Ok(ids) => assert ids.len() == 0,
+        .Err(_) => assert false,
+    }
+    assert parse_opencode_active(r#"{"data":"#) is .Err { .. }
+    assert parse_opencode_active(r#"{"data":"#) is .Err { .. }
+    assert parse_opencode_active(r#"{"data":42}"#) is .Err { .. }
+    assert parse_opencode_active(r#"{"data":{"bad/id":{}}}"#) is .Err { .. }
+}
+
+test "opencode shell and parent parsers" {
+    match parse_opencode_shell(r#"{"location":{},"data":[{"id":"sh_1","status":"running"}]}"#) {
+        .Ok(v) => assert v,
+        .Err(_) => assert false,
+    }
+    match parse_opencode_shell(r#"{"data":[{"id":"sh_1","status":"exited"}]}"#) {
+        .Ok(v) => assert !v,
+        .Err(_) => assert false,
+    }
+    match parse_opencode_shell(r#"{"data":[{"id":"sh_1","status":"timeout"},{"id":"sh_2","status":"killed"}]}"#) {
+        .Ok(v) => assert !v,
+        .Err(_) => assert false,
+    }
+    // 非官方/未知 shell 状态 fail-closed 成 unknown（不再默认 idle）。
+    assert parse_opencode_shell(r#"{"data":[{"id":"sh_1","status":"done"}]}"#) is .Err { .. }
+    assert parse_opencode_shell(r#"{"data":[{"id":"sh_1","status":"pending"}]}"#) is .Err { .. }
+    assert parse_opencode_shell(r#"{"data":[{"id":"sh_1","status":"RUNNING"}]}"#) is .Err { .. }
+    match parse_opencode_shell(r#"{"data":null}"#) {
+        .Ok(v) => assert !v,
+        .Err(_) => assert false,
+    }
+    assert parse_opencode_shell(r#"{"data":[1]}"#) is .Err { .. }
+    assert parse_opencode_shell(r#"{"data":[{"id":"sh_1"}]}"#) is .Err { .. }
+    assert parse_opencode_shell(r#"{"data":[{"status":"running"}]}"#) is .Ok { .. }
+    assert parse_opencode_shell("garbage") is .Err { .. }
+
+    match parse_parent_id(r#"{"data":{"id":"ses_a","parentID":"ses_root"}}"#) {
+        .Ok(p) => assert p is .Some("ses_root"),
+        .Err(_) => assert false,
+    }
+    match parse_parent_id(r#"{"data":{"id":"ses_a"}}"#) {
+        .Ok(p) => assert p is .None,
+        .Err(_) => assert false,
+    }
+    assert parse_parent_id(r#"{"data":{"parentID":"bad/id"}}"#) is .Err { .. }
+    assert parse_parent_id(r#"{"data":[]}"#) is .Err { .. }
+}
+
+test "agy list parser and process fallback" {
+    let sample = "Saved conversations: 2 (total 3.5 MB)\n\nID                                    SIZE      MODIFIED          STATUS  TITLE\nabc-def  2.0 MB    2026-12-23 17:56  idle    hello\nf00-1  1.5 MB    2026-12-23 13:29  running /sleep\n"
+    match parse_agy_list(sample) {
+        .Ok(ss) => {
+            assert ss.len() == 2 && ss[0] == "idle" && ss[1] == "running"
+        },
+        .Err(_) => assert false,
+    }
+    match parse_agy_list("no header\n") {
+        .Ok(_) => assert false,
+        .Err(_) => assert true,
+    }
+    assert parse_agy_list("ID SIZE STATUS\nbad row\n") is .Err { .. }
+
+    match parse_agy_procs("") {
+        .Ok(v) => assert !v,
+        .Err(_) => assert false,
+    }
+    match parse_agy_procs("123 /home/user/.local/bin/agy --print hello") {
+        .Ok(v) => assert v,
+        .Err(_) => assert false,
+    }
+    match parse_agy_procs("123 /usr/bin/agy --prompt-interactive \"fix\"") {
+        .Ok(v) => assert v,
+        .Err(_) => assert false,
+    }
+    match parse_agy_procs("124 /usr/bin/agy server --port 8080") {
+        .Ok(v) => assert !v,
+        .Err(_) => assert false,
+    }
+    match parse_agy_procs("125 /usr/bin/agy conversations list --limit 0") {
+        .Ok(v) => assert !v,
+        .Err(_) => assert false,
+    }
+    match parse_agy_procs("126 /usr/bin/agy --help") {
+        .Ok(v) => assert !v,
+        .Err(_) => assert false,
+    }
+    match parse_agy_procs("127 /usr/bin/agy --print --help") {
+        .Ok(v) => assert v, // 首参数是活跃形态 --print，后置 --help 只是提示词
+        .Err(_) => assert false,
+    }
+    match parse_agy_procs("131 /usr/bin/agy --print server") {
+        .Ok(v) => assert v, // 不能按任意参数子串误判为管理进程
+        .Err(_) => assert false,
+    }
+    match parse_agy_procs("128 /usr/bin/agy") {
+        .Ok(v) => assert v,
+        .Err(_) => assert false,
+    }
+    match parse_agy_procs("129 /usr/bin/agy future-subcommand --new-flag") {
+        .Ok(v) => assert v, // 未知形态 fail-closed 视为活跃
+        .Err(_) => assert false,
+    }
+    match parse_agy_procs("130 /usr/bin/agy server --port 8080") {
+        .Ok(v) => assert !v,
+        .Err(_) => assert false,
+    }
+    assert parse_agy_procs("garbage-no-pid") is .Err { .. }
+}
+
+test "transcript status parser" {
+    assert parse_transcript_status(r#"{"step_index":1,"type":"GENERIC","status":"RUNNING","content":"ok"}"#) is .Ok { .. }
+    match parse_transcript_status(r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE"}"#) {
+        .Ok(s) => assert s == "DONE",
+        .Err(_) => assert false,
+    }
+    assert parse_transcript_status(r#"{"status":"#) is .Err { .. }
+    assert parse_transcript_status(r#"[]"#) is .Err { .. }
+    assert parse_transcript_status(r#"{"type":"GENERIC"}"#) is .Err { .. }
+    assert parse_transcript_status(r#"{"type":"MYSTERY","status":"DONE"}"#) is .Err { .. }
+    assert parse_transcript_status(r#"{"status":"DONE"}"#) is .Err { .. }
+    assert parse_transcript_status(r#"{"type":"CHECKPOINT","status":"DONE"}"#) is .Ok { .. }
+    assert parse_transcript_status(r#"{"type":"ERROR_MESSAGE","status":"DONE"}"#) is .Ok { .. }
+    assert parse_transcript_status(r#"{"type":"GENERIC","status":"CANCELED"}"#) is .Ok { .. }
+}

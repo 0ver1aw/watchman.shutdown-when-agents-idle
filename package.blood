@@ -1,0 +1,6 @@
+Package {
+    name: "watchman"
+    version: "0.1.0"
+    entry: "watchman.main"
+    deps: [Dep { name: "verify", source: .Blood }]
+}

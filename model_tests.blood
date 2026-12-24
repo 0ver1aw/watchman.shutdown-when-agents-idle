@@ -1,0 +1,61 @@
+namespace watchman
+
+test "verify exhaustively proves shutdown safety invariants" {
+    let sp = verify.spec<WatchModel, ModelState, ModelAction>(WatchModel {})
+    let explored = sp.try_explore(verify.ExploreOptions { name: "watchman_safety", deadlock: false })
+    let verdict = explored.verdict
+    let summary = match verdict {
+        .Proved { stats } => {
+            match stats {
+                .Graph { states, edges, depth, .. } => "model proved: states=${states} edges=${edges} depth=${depth}",
+                _ => "model proved: non-graph stats",
+            }
+        },
+        .Violated { .. } => "model violated",
+        .Bounded { .. } => "model bounded",
+        .Unknown { .. } => "model unknown",
+        .Sampled { .. } => "model sampled",
+    }
+    dbg(summary)
+    assert verdict is .Proved { .. }
+    let states = match verdict {
+        .Proved { stats } => match stats { .Graph { states, .. } => states, _ => 0 },
+        _ => 0,
+    }
+    assert states > 20
+}
+
+test "model concrete trace covers schedule, cancel and timeout reset" {
+    // 用一个合法轨迹验证抽象模型动作：全 idle 初始，观测 active 武装，Tick 到排程，
+    // 观测 unknown 取消，恢复后重新排程，Tick 走完倒计时回到 idle 重新监视。
+    let s0 = ModelState {
+        s0: .Idle,
+        s1: .Idle,
+        s2: .Idle,
+        phase: .Unarmed,
+        ever_armed: false,
+        idle_ticks: 0,
+        countdown_ticks: 0,
+        just_cancelled: false,
+        just_reset: false,
+    }
+    assert s0.phase is .Unarmed && !s0.ever_armed
+    let s1 = model_observe(s0, 0, .Active)
+    assert s1.phase is .Monitoring && s1.ever_armed
+    let s2 = model_observe(s1, 0, .Idle)
+    let s3 = model_tick(s2)
+    assert s3.phase is .Monitoring && s3.idle_ticks == 1
+    let s4 = model_tick(s3)
+    assert s4.phase is .CountingDown
+    let s5 = model_observe(s4, 1, .Unknown)
+    assert s5.phase is .Monitoring && s5.just_cancelled
+    assert s5.idle_ticks == 0 && s5.countdown_ticks == 0
+    let s6 = model_observe(s5, 1, .Idle)
+    let s7 = model_tick(s6)
+    let s8 = model_tick(s7)
+    assert s8.phase is .CountingDown
+    let s9 = model_tick(s8)
+    assert s9.phase is .CountingDown && s9.countdown_ticks == 1
+    let s10 = model_tick(s9)
+    assert s10.phase is .Monitoring && s10.just_reset && s10.idle_ticks == 0 && s10.ever_armed
+}

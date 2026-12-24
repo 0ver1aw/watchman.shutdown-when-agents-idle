@@ -1,0 +1,82 @@
+namespace watchman
+
+// 多源监控的统一类型。新增源只需扩展 Source、采集与 Probe 实现，
+// 并加入 all_reports 的聚合列表。
+
+@derive(Copy)
+pub enum Source {
+    OpenCode,
+    Agy,
+    Antigravity,
+}
+
+@derive(Copy)
+pub enum Status {
+    Active,
+    Idle,
+    Unknown,
+}
+
+pub struct SourceReport {
+    pub source: Source,
+    pub status: Status,
+    pub reason: str,
+}
+
+@derive(Copy)
+pub enum Phase {
+    Unarmed,
+    Monitoring,
+    CountingDown,
+}
+
+@derive(Copy)
+pub struct EngineState {
+    pub phase: Phase,
+    pub idle_started_ns: u64,
+    pub has_idle_start: bool,
+    pub unknown_started_ns: u64,
+    pub has_unknown_start: bool,
+    pub countdown_deadline_ns: u64,
+}
+
+@derive(Copy)
+pub enum EngineAction {
+    None,
+    Schedule,
+    Cancel,
+    CountdownComplete,
+}
+
+@derive(Copy)
+pub struct EngineStep {
+    pub state: EngineState,
+    pub action: EngineAction,
+}
+
+pub fn source_label(s: Source) -> str {
+    match s {
+        .OpenCode => "opencode",
+        .Agy => "agy",
+        .Antigravity => "antigravity",
+    }
+}
+
+pub fn status_label(s: Status) -> str {
+    match s {
+        .Active => "active",
+        .Idle => "idle",
+        .Unknown => "unknown",
+    }
+}
+
+pub struct RuntimePaths {
+    pub opencode2: str,
+    pub agy: str,
+    pub ant_brain: str,
+    pub lock_path: str,
+    pub state_path: str,
+    pub shutdown_exe: str,
+    pub pgrep: str,
+    pub timeout_bin: str,
+}

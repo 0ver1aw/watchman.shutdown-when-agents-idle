@@ -1,0 +1,693 @@
+namespace watchman
+
+// 三源 Probe：统一输出 SourceReport。新增源时实现 Probe 并加入 probe_all。
+
+pub struct CmdObservation {
+    pub ran: bool,
+    pub timed_out: bool,
+    pub exit_code: i32,
+    pub stdout: str,
+    pub stderr: str,
+    pub error: str,
+}
+
+pub struct SessionLookup {
+    pub sid: str,
+    pub ok: bool,
+    pub parent: Option<str>,
+    pub error: str,
+}
+
+pub struct OpenCodeEvidence {
+    pub active: CmdObservation,
+    pub shell: CmdObservation,
+    pub lookups: Vec<SessionLookup>,
+    pub excludes: Vec<str>,
+}
+
+pub struct AgyEvidence {
+    pub list: CmdObservation,
+    pub procs: CmdObservation,
+}
+
+pub struct TranscriptEvidence {
+    pub id: str,
+    pub path: str,
+    pub read_ok: bool,
+    pub error: str,
+    pub last_status: str,
+    pub mtime_wall_ns: i64,
+    pub now_wall_ns: i64,
+}
+
+pub struct AntigravityEvidence {
+    pub scan_ok: bool,
+    pub scan_error: str,
+    pub transcripts: Vec<TranscriptEvidence>,
+}
+
+pub struct OpenCodeProbe {
+    pub ev: OpenCodeEvidence,
+}
+
+pub struct AgyProbe {
+    pub ev: AgyEvidence,
+}
+
+pub struct AntigravityProbe {
+    pub ev: AntigravityEvidence,
+}
+
+pub trait Probe {
+    fn source(p: Self) -> Source;
+    fn evaluate(p: Self) -> SourceReport;
+}
+
+pub fn report_of<T: Probe>(p: T) -> SourceReport {
+    p.evaluate()
+}
+
+pub fn cmd_ok(c: CmdObservation) -> bool {
+    c.ran && !c.timed_out && c.exit_code == 0 && c.error.len() == 0
+}
+
+pub fn cmd_failure(c: CmdObservation, label: str) -> str {
+    if !c.ran {
+        "$label did not run"
+    } else if c.timed_out {
+        "$label timed out"
+    } else if c.error.len() > 0 {
+        "$label failed: ${c.error}"
+    } else {
+        "$label exited ${c.exit_code}"
+    }
+}
+
+// ---- Antigravity 常量与尾部自适应读取 ----
+
+pub const PROBE_BUDGET_NS: u64 = 20_000_000_000
+
+pub const ANT_TAIL_INITIAL: u64 = 262144
+pub const ANT_TAIL_MAX: u64 = 16777216
+pub const ANT_RECENT_WINDOW_NS: i64 = 120_000_000_000
+
+// 从窗口文本中取最后一条完整非空行。partial_first 表示窗口起点在行中段（丢弃首段）。
+// 末尾没有换行的半条记录永不当作完整记录解析（避免读到写入中的残缺状态）。
+priv fn select_last_complete_line(txt: str, partial_first: bool, ends_nl: bool) -> Option<str> {
+    let parts = std.text.split(txt, "\n")
+    let plen = parts.len()
+    if plen == 0 {
+        return .None
+    }
+    let start: u64 = if partial_first { 1 } else { 0 }
+    let upper: u64 = if ends_nl { plen } else if plen > 0 { plen - 1 } else { 0 }
+    if upper <= start {
+        return .None
+    }
+    let i = upper
+    while i > start {
+        i = i - 1
+        let cand = parts[i]
+        if cand.len() > 0 {
+            return .Some(cand.clone())
+        }
+    }
+    .None
+}
+
+pub fn read_transcript_on_fs(
+    path: str,
+    id: str,
+    now_wall_ns: i64,
+) -> TranscriptEvidence needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = st.len
+        let chunk: u64 = ANT_TAIL_INITIAL
+        let done = false
+        let ok = false
+        let status_text = ""
+        let err_text = "no complete transcript record found"
+        while !done {
+            let len = if chunk < size { chunk } else { size }
+            let at = size - len
+            let data = std.sys.Fs.read_exact_at(fd, at, len)?
+            let ends_nl = data.len() > 0 && data[data.len() - 1] == 10
+            let txt = std.text.from_utf8_lossy(data)
+            let maybe_line = select_last_complete_line(txt, at > 0, ends_nl)
+            match maybe_line {
+                .None => {
+                    if at == 0 {
+                        err_text = "transcript has no complete JSON line"
+                        done = true
+                    } else if chunk >= ANT_TAIL_MAX {
+                        err_text = "transcript tail exceeds max window"
+                        done = true
+                    } else {
+                        chunk = chunk * 2
+                        if chunk > ANT_TAIL_MAX {
+                            chunk = ANT_TAIL_MAX
+                        }
+                    }
+                },
+                .Some(line) => {
+                    match parse_transcript_status(line) {
+                        .Ok(s) => {
+                            ok = true
+                            status_text = s
+                            done = true
+                        },
+                        .Err(e) => {
+                            err_text = "malformed transcript record: $e"
+                            done = true
+                        },
+                    }
+                },
+            }
+        }
+        TranscriptEvidence {
+            id: id.clone(),
+            path: path.clone(),
+            read_ok: ok,
+            error: err_text,
+            last_status: status_text,
+            mtime_wall_ns: st.modified.ns,
+            now_wall_ns: now_wall_ns,
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => TranscriptEvidence {
+            id: id.clone(),
+            path: path.clone(),
+            read_ok: false,
+            error: "transcript read failed: $kind",
+            last_status: "",
+            mtime_wall_ns: 0,
+            now_wall_ns: now_wall_ns,
+        },
+    }
+}
+
+// ---- 求值（纯函数，测试可脱离 host） ----
+
+fn excluded_root(root: str, excludes: Vec<str>) -> bool {
+    for e in excludes {
+        if e == root {
+            return true
+        }
+    }
+    false
+}
+
+enum ParentLookup {
+    Missing,
+    NoParent,
+    Parent { id: str },
+}
+
+fn lookup_parent(sid: str, lookups: Vec<SessionLookup>) -> Result<ParentLookup, str> {
+    for l in lookups {
+        if l.sid == sid {
+            if !l.ok {
+                return .Err("opencode parent lookup failed for session $sid: ${l.error}")
+            }
+            return match l.parent {
+                .Some(p) => .Ok(ParentLookup.Parent { id: p.clone() }),
+                .None => .Ok(.NoParent),
+            }
+        }
+    }
+    .Ok(.Missing)
+}
+
+pub fn resolve_opencode_root(id: str, lookups: Vec<SessionLookup>) -> Result<str, str> {
+    let cur = id.clone()
+    let depth: u64 = 0
+    while depth <= 64 {
+        match lookup_parent(cur, lookups) {
+            .Err(e) => return .Err(e),
+            .Ok(found) => {
+                match found {
+                    .Missing => return .Err("opencode parent lookup missing for session $cur"),
+                    .NoParent => return .Ok(cur),
+                    .Parent { id: next } => {
+                        if next == cur {
+                            return .Err("opencode parent chain self-cycle at $cur")
+                        }
+                        cur = next
+                    },
+                }
+            },
+        }
+        depth = depth + 1
+    }
+    .Err("opencode parent chain too deep or cyclic")
+}
+
+impl Probe for OpenCodeProbe {
+    fn source(_p: OpenCodeProbe) -> Source {
+        .OpenCode
+    }
+
+    fn evaluate(p: OpenCodeProbe) -> SourceReport {
+        let ev = p.ev
+        if !cmd_ok(ev.active) {
+            return SourceReport {
+                source: .OpenCode,
+                status: .Unknown,
+                reason: cmd_failure(ev.active, "opencode /api/session/active"),
+            }
+        }
+        let ids = match parse_opencode_active(ev.active.stdout) {
+            .Ok(v) => v,
+            .Err(e) => {
+                return SourceReport { source: .OpenCode, status: .Unknown, reason: "opencode active snapshot invalid: $e" }
+            },
+        }
+        let busy_root = ""
+        for id in ids {
+            let root = match resolve_opencode_root(id, ev.lookups) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    return SourceReport { source: .OpenCode, status: .Unknown, reason: "opencode root resolution failed: $e" }
+                },
+            }
+            if !excluded_root(root, ev.excludes) && busy_root.len() == 0 {
+                busy_root = root
+            }
+        }
+        if busy_root.len() > 0 {
+            return SourceReport {
+                source: .OpenCode,
+                status: .Active,
+                reason: "opencode session $busy_root active",
+            }
+        }
+        // 无未排除的活跃会话：按官方兜底检查后台 shell
+        if !cmd_ok(ev.shell) {
+            return SourceReport {
+                source: .OpenCode,
+                status: .Unknown,
+                reason: cmd_failure(ev.shell, "opencode /api/shell"),
+            }
+        }
+        match parse_opencode_shell(ev.shell.stdout) {
+            .Err(e) => SourceReport { source: .OpenCode, status: .Unknown, reason: "opencode shell snapshot invalid: $e" },
+            .Ok(true) => SourceReport {
+                source: .OpenCode,
+                status: .Active,
+                reason: "opencode background shell running",
+            },
+            .Ok(false) => SourceReport {
+                source: .OpenCode,
+                status: .Idle,
+                reason: "no active opencode sessions or shells",
+            },
+        }
+    }
+}
+
+impl Probe for AgyProbe {
+    fn source(_p: AgyProbe) -> Source {
+        .Agy
+    }
+
+    fn evaluate(p: AgyProbe) -> SourceReport {
+        let ev = p.ev
+        if !cmd_ok(ev.list) {
+            return SourceReport {
+                source: .Agy,
+                status: .Unknown,
+                reason: cmd_failure(ev.list, "agy conversations list"),
+            }
+        }
+        let statuses = match parse_agy_list(ev.list.stdout) {
+            .Ok(v) => v,
+            .Err(e) => return SourceReport { source: .Agy, status: .Unknown, reason: "agy list output invalid: $e" },
+        }
+        let active = false
+        let unexpected = ""
+        for st in statuses {
+            if agy_status_is_idle(st) {
+                continue
+            } else if agy_status_is_active(st) {
+                active = true
+            } else if unexpected.len() == 0 {
+                unexpected = "agy list returned unexpected status: $st"
+            }
+        }
+        if unexpected.len() > 0 {
+            return SourceReport { source: .Agy, status: .Unknown, reason: unexpected }
+        }
+        if active {
+            return SourceReport { source: .Agy, status: .Active, reason: "agy conversation active" }
+        }
+        // 官方 list 全 idle：再用活跃 CLI 进程兜底，明确排除空闲 agy server。
+        if !ev.procs.ran || ev.procs.timed_out || ev.procs.error.len() > 0 || !(ev.procs.exit_code == 0 || ev.procs.exit_code == 1) {
+            return SourceReport {
+                source: .Agy,
+                status: .Unknown,
+                reason: cmd_failure(ev.procs, "agy process probe"),
+            }
+        }
+        match parse_agy_procs(ev.procs.stdout) {
+            .Err(e) => SourceReport { source: .Agy, status: .Unknown, reason: "agy process list invalid: $e" },
+            .Ok(true) => SourceReport { source: .Agy, status: .Active, reason: "agy CLI process active" },
+            .Ok(false) => SourceReport { source: .Agy, status: .Idle, reason: "agy conversations idle and no active CLI process" },
+        }
+    }
+}
+
+impl Probe for AntigravityProbe {
+    fn source(_p: AntigravityProbe) -> Source {
+        .Antigravity
+    }
+
+    fn evaluate(p: AntigravityProbe) -> SourceReport {
+        let ev = p.ev
+        if !ev.scan_ok {
+            return SourceReport {
+                source: .Antigravity,
+                status: .Unknown,
+                reason: "antigravity scan failed: ${ev.scan_error}",
+            }
+        }
+        if ev.transcripts.len() == 0 {
+            return SourceReport {
+                source: .Antigravity,
+                status: .Idle,
+                reason: "no antigravity transcripts",
+            }
+        }
+        let active = false
+        let active_reason = ""
+        let unknown_reason = ""
+        for t in ev.transcripts {
+            if !t.read_ok || t.last_status.len() == 0 {
+                if unknown_reason.len() == 0 {
+                    unknown_reason = "antigravity transcript ${t.id} unreadable: ${t.error}"
+                }
+            } else if transcript_status_is_active(t.last_status) {
+                if active_reason.len() == 0 {
+                    active_reason = "antigravity transcript ${t.id} status ${t.last_status}"
+                }
+                active = true
+            } else if transcript_status_is_terminal(t.last_status) {
+                let delta = t.now_wall_ns - t.mtime_wall_ns
+                if delta < 0 || delta <= ANT_RECENT_WINDOW_NS {
+                    // 最近 120s 内仍在写入视为活跃；RUNNING 状态则不受此窗口限制。
+                    if active_reason.len() == 0 {
+                        active_reason = "antigravity transcript ${t.id} recently active"
+                    }
+                    active = true
+                }
+            } else {
+                if unknown_reason.len() == 0 {
+                    unknown_reason = "antigravity transcript ${t.id} has unexpected status ${t.last_status}"
+                }
+            }
+        }
+        if unknown_reason.len() > 0 {
+            SourceReport { source: .Antigravity, status: .Unknown, reason: unknown_reason }
+        } else if active {
+            SourceReport { source: .Antigravity, status: .Active, reason: active_reason }
+        } else {
+            SourceReport { source: .Antigravity, status: .Idle, reason: "all antigravity transcripts complete" }
+        }
+    }
+}
+
+// ---- 真实 host 采集（全部经 std.sys.Process / Fs / Clock effects） ----
+
+pub fn run_capture(
+    timeout_bin: str,
+    program: str,
+    args: Vec<str>,
+    timeout_s: u64,
+) -> CmdObservation needs { std.sys.Process } {
+    // GNU timeout 外再加 std.sys.Process 兜底；stdin 默认 Null（等价 < /dev/null）。
+    run_capture_limits(timeout_bin, program, args, timeout_s, "0.5", (timeout_s + 5) * 1_000_000_000u64)
+}
+
+// 可指定 GNU timeout -k 宽限与外层 Process 硬超时（关机取消命令用它把最坏耗时压在预留内）。
+pub fn run_capture_limits(
+    timeout_bin: str,
+    program: str,
+    args: Vec<str>,
+    timeout_s: u64,
+    kill_after: str,
+    outer_timeout_ns: u64,
+) -> CmdObservation needs { std.sys.Process } {
+    let cmd = std.sys.command(timeout_bin)
+    cmd.args.push("-k")
+    cmd.args.push(kill_after.clone())
+    let secs = "${timeout_s}"
+    cmd.args.push(secs)
+    cmd.args.push(program.clone())
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    cmd.timeout_ns = outer_timeout_ns
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        let code: i32 = 0
+        let err = ""
+        match out.status {
+            .Code { code: c } => {
+                code = c.to_i32()
+                if code == 124 {
+                    err = "timeout"
+                } else if code == 137 {
+                    err = "killed after timeout"
+                }
+            },
+            .Signal { number } => {
+                code = -(number.to_i32())
+                err = "terminated by signal $number"
+            },
+            .Unknown => {
+                code = -1
+                err = "unknown exit status"
+            },
+        }
+        let timed_out = out.timed_out || code == 124 || code == 137
+        CmdObservation {
+            ran: true,
+            timed_out: timed_out,
+            exit_code: code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+            error: err,
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => CmdObservation {
+            ran: false,
+            timed_out: kind is .TimedOut,
+            exit_code: -127,
+            stdout: "",
+            stderr: "",
+            error: "spawn failed: $kind",
+        },
+    }
+}
+
+fn budget_exhausted(label: str) -> CmdObservation {
+    CmdObservation {
+        ran: false,
+        timed_out: true,
+        exit_code: -1,
+        stdout: "",
+        stderr: "",
+        error: "$label skipped: probe budget exhausted",
+    }
+}
+
+pub fn run_capture_until(
+    timeout_bin: str,
+    program: str,
+    args: Vec<str>,
+    timeout_s: u64,
+    deadline_ns: u64,
+) -> CmdObservation needs { std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        return budget_exhausted(program)
+    }
+    let rem_ns = deadline_ns - now
+    // 向下取整到整秒：GNU timeout 最多跑 rem_s 秒（+kill-after 0.5s），不会越过硬截止。
+    let rem_s = rem_ns / 1_000_000_000u64
+    if rem_s == 0 {
+        return budget_exhausted(program)
+    }
+    let eff = if timeout_s < rem_s { timeout_s } else { rem_s }
+    run_capture(timeout_bin, program, args, eff)
+}
+
+pub fn collect_opencode(opts: Options, paths: RuntimePaths, deadline_ns: u64) -> OpenCodeEvidence needs { std.sys.Process, std.sys.Clock } {
+    let active_args: Vec<str> = Vec.new()
+    active_args.push("api")
+    active_args.push("GET")
+    active_args.push("/api/session/active")
+    let active = run_capture_until(paths.timeout_bin, paths.opencode2, active_args, 10, deadline_ns)
+
+    let shell_args: Vec<str> = Vec.new()
+    shell_args.push("api")
+    shell_args.push("GET")
+    shell_args.push("/api/shell")
+    let shell = if cmd_ok(active) {
+        run_capture_until(paths.timeout_bin, paths.opencode2, shell_args, 5, deadline_ns)
+    } else {
+        CmdObservation { ran: false, timed_out: false, exit_code: -1, stdout: "", stderr: "", error: "skipped after active failure" }
+    }
+
+    let lookups: Vec<SessionLookup> = Vec.new()
+    if cmd_ok(active) {
+        match parse_opencode_active(active.stdout) {
+            .Ok(ids) => {
+                let pending: Vec<str> = Vec.new()
+                for id in move ids {
+                    if !pending.contains(id) {
+                        pending.push(id)
+                    }
+                }
+                let queried: Vec<str> = Vec.new()
+                let stop_lookup = false
+                while pending.len() > 0 && queried.len() < 128 && !stop_lookup {
+                    let sid = pending.pop() ?? ""
+                    if sid.len() == 0 || queried.contains(sid) {
+                        continue
+                    }
+                    queried.push(sid.clone())
+                    let session_args: Vec<str> = Vec.new()
+                    session_args.push("api")
+                    session_args.push("GET")
+                    let path_part = std.path.join("/api/session", sid)
+                    session_args.push(path_part)
+                    let obs = run_capture_until(paths.timeout_bin, paths.opencode2, session_args, 3, deadline_ns)
+                    if !cmd_ok(obs) {
+                        lookups.push(SessionLookup {
+                            sid: sid,
+                            ok: false,
+                            parent: .None,
+                            error: "session metadata query failed",
+                        })
+                        // 任一活跃会话查询失败已足以使 OpenCode 源 unknown，停止继续等待。
+                        stop_lookup = true
+                    } else {
+                        match parse_parent_id(obs.stdout) {
+                            .Ok(p) => {
+                                match p {
+                                    .Some(par) => {
+                                        if !queried.contains(par) && !pending.contains(par) {
+                                            pending.push(par.clone())
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                                lookups.push(SessionLookup { sid: sid, ok: true, parent: p, error: "" })
+                            },
+                            .Err(e) => {
+                                lookups.push(SessionLookup { sid: sid, ok: false, parent: .None, error: e })
+                                stop_lookup = true
+                            },
+                        }
+                    }
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    OpenCodeEvidence {
+        active: active,
+        shell: shell,
+        lookups: lookups,
+        excludes: opts.exclude_sessions.clone(),
+    }
+}
+
+pub fn collect_agy(paths: RuntimePaths, deadline_ns: u64) -> AgyEvidence needs { std.sys.Process, std.sys.Clock } {
+    let list_args: Vec<str> = Vec.new()
+    list_args.push("conversations")
+    list_args.push("list")
+    list_args.push("--limit")
+    list_args.push("0")
+    let list = run_capture_until(paths.timeout_bin, paths.agy, list_args, 10, deadline_ns)
+
+    let proc_args: Vec<str> = Vec.new()
+    proc_args.push("-a")
+    proc_args.push("-x")
+    proc_args.push("agy")
+    let procs = run_capture_until(paths.timeout_bin, paths.pgrep, proc_args, 5, deadline_ns)
+    AgyEvidence { list: list, procs: procs }
+}
+
+pub fn collect_antigravity(paths: RuntimePaths, deadline_ns: u64) -> AntigravityEvidence needs { std.sys.Fs, std.sys.Clock } {
+    let root = paths.ant_brain
+    let now_wall_ns = std.sys.Clock.wall().ns
+    try {
+        let exists = std.sys.Fs.exists(root)?
+        if !exists {
+            return AntigravityEvidence {
+                scan_ok: false,
+                scan_error: "brain directory missing: $root",
+                transcripts: Vec.new(),
+            }
+        }
+        let entries = std.sys.Fs.list(root)?
+        let found: Vec<TranscriptEvidence> = Vec.new()
+        for e in move entries {
+            if std.sys.Clock.now() >= deadline_ns {
+                return AntigravityEvidence {
+                    scan_ok: false,
+                    scan_error: "antigravity scan exceeded probe budget",
+                    transcripts: Vec.new(),
+                }
+            }
+            if e.kind is .Dir {
+                let p1 = std.path.join(root, e.name)
+                let p2 = std.path.join(p1, ".system_generated")
+                let p3 = std.path.join(p2, "logs")
+                let tpath = std.path.join(p3, "transcript.jsonl")
+                let texists = std.sys.Fs.exists(tpath)?
+                if texists {
+                    found.push(read_transcript_on_fs(tpath, e.name, now_wall_ns))
+                }
+            }
+        }
+        AntigravityEvidence {
+            scan_ok: true,
+            scan_error: "",
+            transcripts: found,
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => AntigravityEvidence {
+            scan_ok: false,
+            scan_error: "io error: $kind",
+            transcripts: Vec.new(),
+        },
+    }
+}
+
+pub struct ProbeSnapshot {
+    pub reports: Vec<SourceReport>,
+    pub aggregate: Status,
+}
+
+pub fn probe_all(opts: Options, paths: RuntimePaths) -> ProbeSnapshot needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let deadline_ns = std.sys.Clock.now() + PROBE_BUDGET_NS
+    probe_all_until(opts, paths, deadline_ns)
+}
+
+// 指定硬截止时间（倒计时内缩短到截止前预留窗口之前）。
+pub fn probe_all_until(opts: Options, paths: RuntimePaths, deadline_ns: u64) -> ProbeSnapshot needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let oc = OpenCodeProbe { ev: collect_opencode(opts, paths, deadline_ns) }
+    let ag = AgyProbe { ev: collect_agy(paths, deadline_ns) }
+    let an = AntigravityProbe { ev: collect_antigravity(paths, deadline_ns) }
+    let reports: Vec<SourceReport> = Vec.new()
+    reports.push(report_of(oc))
+    reports.push(report_of(ag))
+    reports.push(report_of(an))
+    let agg = aggregate_status(reports)
+    ProbeSnapshot { reports: reports, aggregate: agg }
+}

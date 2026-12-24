@@ -1,0 +1,168 @@
+namespace watchman
+
+pub fn engine_new() -> EngineState {
+    EngineState {
+        phase: .Unarmed,
+        idle_started_ns: 0,
+        has_idle_start: false,
+        unknown_started_ns: 0,
+        has_unknown_start: false,
+        countdown_deadline_ns: 0,
+    }
+}
+
+pub fn aggregate_status(reports: Vec<SourceReport>) -> Status {
+    let any_unknown = false
+    let any_active = false
+    for r in reports {
+        if r.status is .Unknown {
+            any_unknown = true
+        } else if r.status is .Active {
+            any_active = true
+        }
+    }
+    if any_unknown {
+        .Unknown
+    } else if any_active {
+        .Active
+    } else if reports.len() > 0 {
+        .Idle
+    } else {
+        .Unknown
+    }
+}
+
+fn sat_delta(now: u64, then: u64) -> u64 {
+    if now >= then { now - then } else { 0 }
+}
+
+pub fn engine_step(
+    e: EngineState,
+    now: u64,
+    status: Status,
+    stable_ns: u64,
+    countdown_ns: u64,
+) -> EngineStep {
+    let st = e
+    match status {
+        .Active => {
+            let was_counting = st.phase is .CountingDown
+            EngineStep {
+                state: EngineState {
+                    phase: .Monitoring,
+                    idle_started_ns: now,
+                    has_idle_start: true,
+                    unknown_started_ns: 0,
+                    has_unknown_start: false,
+                    countdown_deadline_ns: 0,
+                },
+                action: if was_counting { .Cancel } else { .None },
+            }
+        },
+        .Unknown => {
+            if st.phase is .Unarmed {
+                EngineStep { state: st, action: .None }
+            } else if st.phase is .CountingDown {
+                // 倒计时内 unknown：必须取消排程，并重新累计完整稳定期。
+                EngineStep {
+                    state: EngineState {
+                        phase: .Monitoring,
+                        idle_started_ns: now,
+                        has_idle_start: true,
+                        unknown_started_ns: now,
+                        has_unknown_start: true,
+                        countdown_deadline_ns: 0,
+                    },
+                    action: .Cancel,
+                }
+            } else if st.has_unknown_start {
+                EngineStep { state: st, action: .None }
+            } else {
+                EngineStep {
+                    state: EngineState {
+                        phase: .Monitoring,
+                        idle_started_ns: st.idle_started_ns,
+                        has_idle_start: st.has_idle_start,
+                        unknown_started_ns: now,
+                        has_unknown_start: true,
+                        countdown_deadline_ns: 0,
+                    },
+                    action: .None,
+                }
+            }
+        },
+        .Idle => {
+            if st.phase is .Unarmed {
+                EngineStep { state: st, action: .None }
+            } else if st.phase is .CountingDown {
+                if now >= st.countdown_deadline_ns {
+                    // 倒计时走完仍存活：重置 idle 重新监视（调用方先处理 90s 存活等待）。
+                    EngineStep {
+                        state: EngineState {
+                            phase: .Monitoring,
+                            idle_started_ns: now,
+                            has_idle_start: true,
+                            unknown_started_ns: 0,
+                            has_unknown_start: false,
+                            countdown_deadline_ns: 0,
+                        },
+                        action: .CountdownComplete,
+                    }
+                } else {
+                    EngineStep { state: st, action: .None }
+                }
+            } else {
+                let started = if st.has_idle_start { st.idle_started_ns } else { now }
+                // unknown 期间暂停计时：恢复 idle 后把 unknown 时长扣除。
+                let adjusted = if st.has_unknown_start {
+                    started + sat_delta(now, st.unknown_started_ns)
+                } else {
+                    started
+                }
+                let elapsed = sat_delta(now, adjusted)
+                if elapsed >= stable_ns {
+                    EngineStep {
+                        state: EngineState {
+                            phase: .CountingDown,
+                            idle_started_ns: adjusted,
+                            has_idle_start: true,
+                            unknown_started_ns: 0,
+                            has_unknown_start: false,
+                            countdown_deadline_ns: now + countdown_ns,
+                        },
+                        action: .Schedule,
+                    }
+                } else {
+                    EngineStep {
+                        state: EngineState {
+                            phase: .Monitoring,
+                            idle_started_ns: adjusted,
+                            has_idle_start: true,
+                            unknown_started_ns: 0,
+                            has_unknown_start: false,
+                            countdown_deadline_ns: 0,
+                        },
+                        action: .None,
+                    }
+                }
+            }
+        },
+    }
+}
+
+// 90s 等待 Windows 关机超时后重新开始 idle 计时。
+pub fn engine_reset_idle_after_wait(e: EngineState, now: u64) -> EngineState {
+    let st = e
+    EngineState {
+        phase: if st.phase is .Unarmed { .Unarmed } else { .Monitoring },
+        idle_started_ns: now,
+        has_idle_start: !(st.phase is .Unarmed),
+        unknown_started_ns: 0,
+        has_unknown_start: false,
+        countdown_deadline_ns: 0,
+    }
+}
+
+pub fn countdown_remaining_ns(st: EngineState, now: u64) -> u64 {
+    sat_delta(st.countdown_deadline_ns, now)
+}
