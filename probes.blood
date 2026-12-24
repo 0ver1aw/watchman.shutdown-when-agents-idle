@@ -418,14 +418,68 @@ impl Probe for AntigravityProbe {
     }
 }
 
-// ---- 真实 host 采集（全部经 std.sys.Process / Fs / Clock effects） ----
+// ---- 真实 host 采集（全部经 std.sys.Process / Fs / Clock / Env effects） ----
+
+// 从 Windows 启动的 WSL 继承 http_proxy 等变量，opencode2 api 访问 localhost 会走代理挂起。
+// 所有探测/关机子进程统一剔除 *_proxy（大小写不敏感）。
+pub fn is_proxy_env_key(key: str) -> bool {
+    let n = key.len()
+    if n < 6 { return false }
+    let suffix = "_proxy"
+    let i: u64 = 0
+    while i < 6 {
+        let a = key.byte(n - 6 + i)
+        let b = suffix.byte(i)
+        if b == 95 {
+            if a != 95 { return false }
+        } else if (a | 32) != b {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn filter_proxy_env(entries: Vec<str>) -> Vec<str> {
+    let kept: Vec<str> = Vec.new()
+    for entry in entries {
+        let n = entry.len()
+        let eq: u64 = n
+        let i: u64 = 0
+        while i < n {
+            if entry.byte(i) == 61 {
+                eq = i
+                break
+            }
+            i = i + 1
+        }
+        if eq < n && is_proxy_env_key(entry[0..eq]) { continue }
+        kept.push(entry.clone())
+    }
+    kept
+}
+
+pub fn child_env() -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = Vec.new()
+    for e in std.sys.Env.vars_bytes() {
+        let entry = try {
+            let k = e.key.to_str()?;
+            let v = e.value.to_str()?;
+            "${k}=${v}"
+        } catch {
+            std.Malformed { .. } => "",
+        }
+        if entry.len() > 0 { entries.push(entry) }
+    }
+    filter_proxy_env(entries)
+}
 
 pub fn run_capture(
     timeout_bin: str,
     program: str,
     args: Vec<str>,
     timeout_s: u64,
-) -> CmdObservation needs { std.sys.Process } {
+) -> CmdObservation needs { std.sys.Process, std.sys.Env } {
     // GNU timeout 外再加 std.sys.Process 兜底；stdin 默认 Null（等价 < /dev/null）。
     run_capture_limits(timeout_bin, program, args, timeout_s, "0.5", (timeout_s + 5) * 1_000_000_000u64)
 }
@@ -438,7 +492,7 @@ pub fn run_capture_limits(
     timeout_s: u64,
     kill_after: str,
     outer_timeout_ns: u64,
-) -> CmdObservation needs { std.sys.Process } {
+) -> CmdObservation needs { std.sys.Process, std.sys.Env } {
     let cmd = std.sys.command(timeout_bin)
     cmd.args.push("-k")
     cmd.args.push(kill_after.clone())
@@ -448,6 +502,7 @@ pub fn run_capture_limits(
     for a in args {
         cmd.args.push(a.clone())
     }
+    cmd.env = Option.Some(child_env())
     cmd.timeout_ns = outer_timeout_ns
     try {
         let out = std.sys.Process.run_status(cmd)?
@@ -509,7 +564,7 @@ pub fn run_capture_until(
     args: Vec<str>,
     timeout_s: u64,
     deadline_ns: u64,
-) -> CmdObservation needs { std.sys.Process, std.sys.Clock } {
+) -> CmdObservation needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
     let now = std.sys.Clock.now()
     if now >= deadline_ns {
         return budget_exhausted(program)
@@ -524,7 +579,7 @@ pub fn run_capture_until(
     run_capture(timeout_bin, program, args, eff)
 }
 
-pub fn collect_opencode(opts: Options, paths: RuntimePaths, deadline_ns: u64) -> OpenCodeEvidence needs { std.sys.Process, std.sys.Clock } {
+pub fn collect_opencode(opts: Options, paths: RuntimePaths, deadline_ns: u64) -> OpenCodeEvidence needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
     let active_args: Vec<str> = Vec.new()
     active_args.push("api")
     active_args.push("GET")
@@ -606,7 +661,7 @@ pub fn collect_opencode(opts: Options, paths: RuntimePaths, deadline_ns: u64) ->
     }
 }
 
-pub fn collect_agy(paths: RuntimePaths, deadline_ns: u64) -> AgyEvidence needs { std.sys.Process, std.sys.Clock } {
+pub fn collect_agy(paths: RuntimePaths, deadline_ns: u64) -> AgyEvidence needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
     let list_args: Vec<str> = Vec.new()
     list_args.push("conversations")
     list_args.push("list")
@@ -674,13 +729,13 @@ pub struct ProbeSnapshot {
     pub aggregate: Status,
 }
 
-pub fn probe_all(opts: Options, paths: RuntimePaths) -> ProbeSnapshot needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+pub fn probe_all(opts: Options, paths: RuntimePaths) -> ProbeSnapshot needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let deadline_ns = std.sys.Clock.now() + PROBE_BUDGET_NS
     probe_all_until(opts, paths, deadline_ns)
 }
 
 // 指定硬截止时间（倒计时内缩短到截止前预留窗口之前）。
-pub fn probe_all_until(opts: Options, paths: RuntimePaths, deadline_ns: u64) -> ProbeSnapshot needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+pub fn probe_all_until(opts: Options, paths: RuntimePaths, deadline_ns: u64) -> ProbeSnapshot needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let oc = OpenCodeProbe { ev: collect_opencode(opts, paths, deadline_ns) }
     let ag = AgyProbe { ev: collect_agy(paths, deadline_ns) }
     let an = AntigravityProbe { ev: collect_antigravity(paths, deadline_ns) }

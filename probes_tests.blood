@@ -269,3 +269,41 @@ test "aggregate status fail-closed priority" {
     assert aggregate_status(rs3) is .Idle
     assert aggregate_status(Vec.new()) is .Unknown
 }
+
+test "proxy env filtering is case-insensitive and keeps other entries" {
+    let input: Vec<str> = Vec.new()
+    input.push("http_proxy=http://127.0.0.1:7890")
+    input.push("HTTPS_PROXY=http://127.0.0.1:7890")
+    input.push("all_proxy=socks5://127.0.0.1:1080")
+    input.push("NO_PROXY=localhost")
+    input.push("x_proxy=1")
+    input.push("PATH=/usr/bin:/bin")
+    input.push("MY_VAR=a=b")
+    input.push("http_proxy_extra=keep")
+    input.push("PROXY=keep")
+    let out = filter_proxy_env(input)
+    assert out.len() == 4
+    assert out[0] == "PATH=/usr/bin:/bin"
+    assert out[1] == "MY_VAR=a=b"
+    assert out[2] == "http_proxy_extra=keep"
+    assert out[3] == "PROXY=keep"
+}
+
+test "child env removes proxy vars read from Env service" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("http_proxy", "http://127.0.0.1:7890")
+        std.sys.Env.Test.set("HTTPS_PROXY", "http://127.0.0.1:7890")
+        std.sys.Env.Test.set("NO_PROXY", "localhost")
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        std.sys.Env.Test.set("KEEP_ME", "a=b")
+        let env = child_env()
+        assert env.len() == 2
+        let path_ok = false
+        let keep_ok = false
+        for e in env {
+            if e == "PATH=/usr/bin:/bin" { path_ok = true }
+            if e == "KEEP_ME=a=b" { keep_ok = true }
+        }
+        assert path_ok && keep_ok
+    }
+}

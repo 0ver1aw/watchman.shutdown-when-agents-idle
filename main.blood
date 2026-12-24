@@ -134,7 +134,7 @@ fn clear_state(opts: Options, paths: RuntimePaths) needs { std.sys.Fs } {
     let _ = std.sys.Fs.remove(paths.state_path) ?? ()
 }
 
-fn shutdown_command(opts: Options, paths: RuntimePaths, action: str) -> CmdObservation needs { std.sys.Process } {
+fn shutdown_command(opts: Options, paths: RuntimePaths, action: str) -> CmdObservation needs { std.sys.Process, std.sys.Env } {
     if action == "cancel" {
         let cancel_args: Vec<str> = Vec.new()
         cancel_args.push("/a")
@@ -180,7 +180,7 @@ pub fn shutdown_fail_message(code: i32, timed_out: bool) -> str {
     }
 }
 
-fn cancel_with_retry(opts: Options, paths: RuntimePaths, attempts: u64) -> bool needs { std.sys.Process, std.sys.Stdio } {
+fn cancel_with_retry(opts: Options, paths: RuntimePaths, attempts: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
     let attempt: u64 = 0
     let confirmed = false
     while attempt < attempts && !confirmed {
@@ -195,7 +195,7 @@ fn cancel_with_retry(opts: Options, paths: RuntimePaths, attempts: u64) -> bool 
     confirmed
 }
 
-fn do_shutdown_schedule(opts: Options, paths: RuntimePaths) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+fn do_shutdown_schedule(opts: Options, paths: RuntimePaths) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
     let cmd_text = "${paths.shutdown_exe} /s /t ${opts.countdown_s}"
     if opts.dry_run {
         log_line("DRY-RUN: would execute: $cmd_text")
@@ -225,7 +225,7 @@ fn do_shutdown_schedule(opts: Options, paths: RuntimePaths) -> u8 needs { std.sy
     1
 }
 
-fn do_shutdown_cancel(opts: Options, paths: RuntimePaths, attempts: u64) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+fn do_shutdown_cancel(opts: Options, paths: RuntimePaths, attempts: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     let cmd_text = "${paths.shutdown_exe} /a"
     if opts.dry_run {
         log_line("DRY-RUN: would execute: $cmd_text")
@@ -243,7 +243,7 @@ fn do_shutdown_cancel(opts: Options, paths: RuntimePaths, attempts: u64) -> bool
     false
 }
 
-fn recover_unfinished_state(opts: Options, paths: RuntimePaths) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+fn recover_unfinished_state(opts: Options, paths: RuntimePaths) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     if !exists_any(paths.state_path) {
         return true
     }
@@ -266,7 +266,7 @@ fn format_probe_line(r: SourceReport) -> str {
     "${source_label(r.source)}: ${status_label(r.status)} - ${r.reason}"
 }
 
-fn run_once(opts: Options, paths: RuntimePaths) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+fn run_once(opts: Options, paths: RuntimePaths) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let snap = probe_all(opts, paths)
     for r in move snap.reports {
         log_line(format_probe_line(r))
@@ -321,7 +321,7 @@ fn handle_signal_exit(
     eng: EngineState,
     opts: Options,
     paths: RuntimePaths,
-) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     log_line("signal ${signal_name(sig)} received, exiting")
     if eng.phase is .CountingDown {
         log_line("cancelling scheduled shutdown before exit")
@@ -343,7 +343,7 @@ fn monitor_body(
     w: std.sys.SignalWatcher,
     opts: Options,
     paths: RuntimePaths,
-) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
     let excl_text = if opts.exclude_sessions.len() == 0 { "none" } else { "configured" }
     log_line("watchman-blood started (poll=${opts.poll_s}s stable=${opts.stable_s}s countdown=${opts.countdown_s}s dry_run=${opts.dry_run})")
     log_line("exclude sessions: $excl_text")
@@ -476,7 +476,7 @@ fn monitor_body(
     exit_code
 }
 
-fn run_with_lock(opts: Options, paths: RuntimePaths) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+fn run_with_lock(opts: Options, paths: RuntimePaths) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
     let fd = try { std.sys.Fs.open(paths.lock_path, .ReadWriteCreate)? } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("ERROR: cannot open lock ${paths.lock_path}: $kind")

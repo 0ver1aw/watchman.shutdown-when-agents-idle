@@ -95,7 +95,7 @@ test "collect_antigravity scans only brain transcripts and fails closed" {
 }
 
 test "shutdown dry-run prints command and has no effect" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
         let paths = test_paths("/ant")
         let opts = options_default()
         opts.dry_run = true
@@ -109,7 +109,7 @@ test "shutdown dry-run prints command and has no effect" {
 }
 
 test "shutdown schedule under Process.Test writes state and cancel clears it" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
         let paths = test_paths("/ant")
         let opts = options_default()
         opts.dry_run = false
@@ -134,7 +134,7 @@ test "shutdown schedule under Process.Test writes state and cancel clears it" {
 }
 
 test "recover unfinished state cancels and clears state" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
         let paths = test_paths("/ant")
         std.sys.write_text(paths.state_path, "pid=99\ndeadline=1\ncountdown=60\n")?
         let opts = options_default()
@@ -144,7 +144,7 @@ test "recover unfinished state cancels and clears state" {
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert std.text.contains(out, "WARNING: recovering unfinished shutdown state")
     }
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
         let paths = test_paths("/ant")
         std.sys.write_text(paths.state_path, "pid=99\n")?
         let opts = options_default()
@@ -158,7 +158,7 @@ test "recover unfinished state cancels and clears state" {
 }
 
 test "probe_all is fully effect isolated under MemFs+Process.Test+Clock.Test" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Env.Test } {
         let paths = test_paths("/missing-ant")
         let opts = options_default()
         let snap = probe_all(opts, paths)
@@ -188,7 +188,7 @@ test "signal watcher delivers injected INT under Signals.Test" {
 }
 
 test "probe budget deadline fails closed without spawning" {
-    provide { std.sys.Process.Test, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test, std.sys.Clock.Test, std.sys.Env.Test } {
         let args: Vec<str> = Vec.new()
         let obs = run_capture_until("/usr/bin/timeout", "/fake", args, 10, std.sys.Clock.now())
         assert !obs.ran && obs.timed_out
@@ -201,7 +201,7 @@ test "probe budget deadline fails closed without spawning" {
 }
 
 test "write_state failure refuses scheduling and cancel classification is conservative" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test } {
         let paths = test_paths("/ant")
         paths.state_path = "/missing-dir/watchman.state"
         let opts = options_default()
