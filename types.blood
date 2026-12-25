@@ -71,7 +71,7 @@ pub fn status_label(s: Status) -> str {
 }
 
 pub struct RuntimePaths {
-    pub opencode2: str,
+    pub opencode: str,
     pub agy: str,
     pub ant_brain: str,
     pub lock_path: str,

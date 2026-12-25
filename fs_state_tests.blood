@@ -2,7 +2,7 @@ namespace watchman
 
 fn test_paths(brain: str) -> RuntimePaths {
     RuntimePaths {
-        opencode2: "/usr/bin/opencode2",
+        opencode: "/usr/bin/opencode",
         agy: "/usr/bin/agy",
         ant_brain: brain.clone(),
         lock_path: "/watchman-test.lock",
@@ -227,4 +227,30 @@ test "write_state failure refuses scheduling and cancel classification is conser
     assert std.text.contains(shutdown_fail_message(166, false), "already scheduled")
     assert std.text.contains(shutdown_fail_message(-1, true), "超时")
     assert std.text.contains(shutdown_fail_message(1, false), "/s 失败")
+}
+
+test "pick_bin_fallback prefers primary env over legacy fallback" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let cands: Vec<str> = Vec.new()
+        cands.push("/opt/opencode")
+        std.sys.Fs.make_dir_all("/opt")?
+        std.sys.write_text("/opt/opencode", "")?
+        let primary = "WATCHMAN_OPENCODE_BIN"
+        let legacy = "WATCHMAN_OPENCODE2_BIN"
+
+        // 主变量与旧变量均未设 => 命中候选路径
+        assert pick_bin_fallback(primary, legacy, cands, "opencode") == "/opt/opencode"
+
+        // 主变量未设、旧变量非空 => 回退旧变量
+        std.sys.Env.Test.set(legacy, "/legacy/opencode")
+        assert pick_bin_fallback(primary, legacy, cands, "opencode") == "/legacy/opencode"
+
+        // 主变量为空串 => 仍视为未配置，回退旧变量
+        std.sys.Env.Test.set(primary, "")
+        assert pick_bin_fallback(primary, legacy, cands, "opencode") == "/legacy/opencode"
+
+        // 主变量非空（即使路径不存在）=> 主变量优先，不静默回退旧变量
+        std.sys.Env.Test.set(primary, "/nonexistent/opencode")
+        assert pick_bin_fallback(primary, legacy, cands, "opencode") == "/nonexistent/opencode"
+    }
 }

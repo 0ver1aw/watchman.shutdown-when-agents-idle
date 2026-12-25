@@ -52,14 +52,27 @@ fn pick_bin(env_name: str, candidates: Vec<str>, fallback: str) -> str needs { s
     chosen
 }
 
+fn pick_bin_fallback(primary_env: str, fallback_env: str, candidates: Vec<str>, fallback: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var(primary_env) {
+        .Some(v) => {
+            if v.len() > 0 {
+                return v
+            }
+        },
+        .None => {},
+    }
+    pick_bin(fallback_env, candidates, fallback)
+}
+
 fn resolve_paths() -> RuntimePaths needs { std.sys.Env, std.sys.Fs } {
     let home = env_str("HOME", "")
     let oc_cands: Vec<str> = Vec.new()
     if home.len() > 0 {
-        oc_cands.push(std.path.join(home, ".local/bin/opencode2"))
+        oc_cands.push(std.path.join(home, ".local/bin/opencode"))
     }
-    oc_cands.push("/usr/local/bin/opencode2")
-    let opencode2 = pick_bin("WATCHMAN_OPENCODE2_BIN", oc_cands, "opencode2")
+    oc_cands.push("/usr/local/bin/opencode")
+    // 兼容旧变量名 WATCHMAN_OPENCODE2_BIN；仅在主变量未设或为空时回退，主变量非空无效仍 fail-closed。
+    let opencode = pick_bin_fallback("WATCHMAN_OPENCODE_BIN", "WATCHMAN_OPENCODE2_BIN", oc_cands, "opencode")
 
     let agy_cands: Vec<str> = Vec.new()
     if home.len() > 0 {
@@ -88,7 +101,7 @@ fn resolve_paths() -> RuntimePaths needs { std.sys.Env, std.sys.Fs } {
     let timeout_bin = pick_bin("WATCHMAN_TIMEOUT_BIN", to_cands, "timeout")
 
     RuntimePaths {
-        opencode2: opencode2,
+        opencode: opencode,
         agy: agy,
         ant_brain: ant_brain,
         lock_path: lock_path,
@@ -292,8 +305,12 @@ fn sleep_for(w: std.sys.SignalWatcher, ns: u64) -> Option<std.sys.Signal> needs 
         return check_pending_signal(w)
     }
     let deadline = std.sys.Clock.now() + ns
-    while std.sys.Clock.now() < deadline {
-        let left = deadline - std.sys.Clock.now()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break
+        }
+        let left = deadline - now
         let waited = try { std.sys.Signals.wait(w, Option.Some(left))? } catch {
             std.sys.IoError { .. } => return Option.Some(std.sys.Signal.Term),
         }
@@ -368,7 +385,7 @@ fn monitor_body(
             false
         }
         let agg = if reserve_wait {
-            // 倒计时最后 CANCEL_RESERVE_NS（5s）预留取消窗口：不再发起新探测，
+            // 倒计时最后 CANCEL_RESERVE_NS（2.5s，加最小探测 1s 合计约 3.5s）预留取消窗口：不再发起新探测，
             // 等待到期；此前每轮探测预算都保证在预留窗口开始前结束。等待期间
             // 收到信号仍立即 /a 取消。
             let dl = eng.countdown_deadline_ns

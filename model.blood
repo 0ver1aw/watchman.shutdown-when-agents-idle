@@ -43,12 +43,6 @@ pub struct ModelState {
 @derive(Copy)
 pub struct WatchModel {}
 
-priv fn model_src_at(st: ModelState, which: u8) -> MSrc {
-    if which == 0 { st.s0 }
-    else if which == 1 { st.s1 }
-    else { st.s2 }
-}
-
 priv fn model_set_src(st: ModelState, which: u8, next: MSrc) -> ModelState {
     let base = st
     if which == 0 {

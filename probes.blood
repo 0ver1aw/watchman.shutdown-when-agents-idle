@@ -308,6 +308,38 @@ impl Probe for OpenCodeProbe {
     }
 }
 
+priv fn evaluate_agy_list(list: CmdObservation) -> Option<SourceReport> {
+    if !cmd_ok(list) {
+        return .Some(SourceReport {
+            source: .Agy,
+            status: .Unknown,
+            reason: cmd_failure(list, "agy conversations list"),
+        })
+    }
+    let statuses = match parse_agy_list(list.stdout) {
+        .Ok(v) => v,
+        .Err(e) => return .Some(SourceReport { source: .Agy, status: .Unknown, reason: "agy list output invalid: $e" }),
+    }
+    let active = false
+    let unexpected = ""
+    for st in statuses {
+        if agy_status_is_idle(st) {
+            continue
+        } else if agy_status_is_active(st) {
+            active = true
+        } else if unexpected.len() == 0 {
+            unexpected = "agy list returned unexpected status: $st"
+        }
+    }
+    if unexpected.len() > 0 {
+        .Some(SourceReport { source: .Agy, status: .Unknown, reason: unexpected })
+    } else if active {
+        .Some(SourceReport { source: .Agy, status: .Active, reason: "agy conversation active" })
+    } else {
+        .None
+    }
+}
+
 impl Probe for AgyProbe {
     fn source(_p: AgyProbe) -> Source {
         .Agy
@@ -315,33 +347,9 @@ impl Probe for AgyProbe {
 
     fn evaluate(p: AgyProbe) -> SourceReport {
         let ev = p.ev
-        if !cmd_ok(ev.list) {
-            return SourceReport {
-                source: .Agy,
-                status: .Unknown,
-                reason: cmd_failure(ev.list, "agy conversations list"),
-            }
-        }
-        let statuses = match parse_agy_list(ev.list.stdout) {
-            .Ok(v) => v,
-            .Err(e) => return SourceReport { source: .Agy, status: .Unknown, reason: "agy list output invalid: $e" },
-        }
-        let active = false
-        let unexpected = ""
-        for st in statuses {
-            if agy_status_is_idle(st) {
-                continue
-            } else if agy_status_is_active(st) {
-                active = true
-            } else if unexpected.len() == 0 {
-                unexpected = "agy list returned unexpected status: $st"
-            }
-        }
-        if unexpected.len() > 0 {
-            return SourceReport { source: .Agy, status: .Unknown, reason: unexpected }
-        }
-        if active {
-            return SourceReport { source: .Agy, status: .Active, reason: "agy conversation active" }
+        match evaluate_agy_list(ev.list) {
+            .Some(r) => return r,
+            .None => {},
         }
         // 官方 list 全 idle：再用活跃 CLI 进程兜底，明确排除空闲 agy server。
         if !ev.procs.ran || ev.procs.timed_out || ev.procs.error.len() > 0 || !(ev.procs.exit_code == 0 || ev.procs.exit_code == 1) {
@@ -420,7 +428,7 @@ impl Probe for AntigravityProbe {
 
 // ---- 真实 host 采集（全部经 std.sys.Process / Fs / Clock / Env effects） ----
 
-// 从 Windows 启动的 WSL 继承 http_proxy 等变量，opencode2 api 访问 localhost 会走代理挂起。
+// 从 Windows 启动的 WSL 继承 http_proxy 等变量，opencode api 访问 localhost 会走代理挂起。
 // 所有探测/关机子进程统一剔除 *_proxy（大小写不敏感）。
 pub fn is_proxy_env_key(key: str) -> bool {
     let n = key.len()
@@ -462,14 +470,23 @@ pub fn filter_proxy_env(entries: Vec<str>) -> Vec<str> {
 pub fn child_env() -> Vec<str> needs { std.sys.Env } {
     let entries: Vec<str> = Vec.new()
     for e in std.sys.Env.vars_bytes() {
-        let entry = try {
-            let k = e.key.to_str()?;
-            let v = e.value.to_str()?;
-            "${k}=${v}"
-        } catch {
-            std.Malformed { .. } => "",
+        // std.sys.Command.env 仅接受 Vec<str>，无法透传原始非 UTF-8 字节；
+        // 解码失败的条目跳过（不透传也不打印值，避免误传非 UTF-8 *_proxy 或泄露凭据）。
+        let entry: Result<str, std.Malformed> = try {
+            let k = e.key.to_str()?
+            if k.len() == 0 {
+                ""
+            } else {
+                let v = e.value.to_str()?
+                "${k}=${v}"
+            }
         }
-        if entry.len() > 0 { entries.push(entry) }
+        match entry {
+            .Ok(s) => {
+                if s.len() > 0 { entries.push(s) }
+            },
+            .Err(_) => {},
+        }
     }
     filter_proxy_env(entries)
 }
@@ -584,26 +601,17 @@ pub fn collect_opencode(opts: Options, paths: RuntimePaths, deadline_ns: u64) ->
     active_args.push("api")
     active_args.push("GET")
     active_args.push("/api/session/active")
-    let active = run_capture_until(paths.timeout_bin, paths.opencode2, active_args, 10, deadline_ns)
-
-    let shell_args: Vec<str> = Vec.new()
-    shell_args.push("api")
-    shell_args.push("GET")
-    shell_args.push("/api/shell")
-    let shell = if cmd_ok(active) {
-        run_capture_until(paths.timeout_bin, paths.opencode2, shell_args, 5, deadline_ns)
-    } else {
-        CmdObservation { ran: false, timed_out: false, exit_code: -1, stdout: "", stderr: "", error: "skipped after active failure" }
-    }
+    let active = run_capture_until(paths.timeout_bin, paths.opencode, active_args, 10, deadline_ns)
 
     let lookups: Vec<SessionLookup> = Vec.new()
+    let need_shell = false
     if cmd_ok(active) {
         match parse_opencode_active(active.stdout) {
             .Ok(ids) => {
                 let pending: Vec<str> = Vec.new()
-                for id in move ids {
+                for id in ids {
                     if !pending.contains(id) {
-                        pending.push(id)
+                        pending.push(id.clone())
                     }
                 }
                 let queried: Vec<str> = Vec.new()
@@ -619,7 +627,7 @@ pub fn collect_opencode(opts: Options, paths: RuntimePaths, deadline_ns: u64) ->
                     session_args.push("GET")
                     let path_part = std.path.join("/api/session", sid)
                     session_args.push(path_part)
-                    let obs = run_capture_until(paths.timeout_bin, paths.opencode2, session_args, 3, deadline_ns)
+                    let obs = run_capture_until(paths.timeout_bin, paths.opencode, session_args, 3, deadline_ns)
                     if !cmd_ok(obs) {
                         lookups.push(SessionLookup {
                             sid: sid,
@@ -649,9 +657,36 @@ pub fn collect_opencode(opts: Options, paths: RuntimePaths, deadline_ns: u64) ->
                         }
                     }
                 }
+                // 与 evaluate 严格对齐：仅当全部活跃会话均成功解析到根且全在 exclude 内（含 ids 为空）时才调 /api/shell；
+                // 不能只看 !stop_lookup（queried>=128 提前结束时仍可能缺失 lookup）。
+                let all_excluded = true
+                for id in ids {
+                    match resolve_opencode_root(id, lookups) {
+                        .Ok(r) => {
+                            if !excluded_root(r, opts.exclude_sessions) {
+                                all_excluded = false
+                                break
+                            }
+                        },
+                        .Err(_) => {
+                            all_excluded = false
+                            break
+                        },
+                    }
+                }
+                need_shell = all_excluded
             },
             .Err(_) => {},
         }
+    }
+    let shell_args: Vec<str> = Vec.new()
+    shell_args.push("api")
+    shell_args.push("GET")
+    shell_args.push("/api/shell")
+    let shell = if need_shell {
+        run_capture_until(paths.timeout_bin, paths.opencode, shell_args, 5, deadline_ns)
+    } else {
+        CmdObservation { ran: false, timed_out: false, exit_code: -1, stdout: "", stderr: "", error: "skipped: active/unknown/invalid short-circuited" }
     }
     OpenCodeEvidence {
         active: active,
@@ -673,7 +708,11 @@ pub fn collect_agy(paths: RuntimePaths, deadline_ns: u64) -> AgyEvidence needs {
     proc_args.push("-a")
     proc_args.push("-x")
     proc_args.push("agy")
-    let procs = run_capture_until(paths.timeout_bin, paths.pgrep, proc_args, 5, deadline_ns)
+    let procs = if evaluate_agy_list(list) is .None {
+        run_capture_until(paths.timeout_bin, paths.pgrep, proc_args, 5, deadline_ns)
+    } else {
+        CmdObservation { ran: false, timed_out: false, exit_code: -1, stdout: "", stderr: "", error: "skipped: agy list already decided" }
+    }
     AgyEvidence { list: list, procs: procs }
 }
 

@@ -2,7 +2,29 @@ namespace watchman
 
 // 纯解析与判定：不触达任何 host 服务，便于 100% 离线测试与 fail-closed 验证。
 
+// 严格校验整份 JSON 为单一完整对象，拒绝截断内容（如 {"data":null）与尾部垃圾（含非法空白 \f）。
+priv fn validate_root_object(raw: str, err_not_obj: str, err_bad_json: str) -> Result<bool, str> {
+    try {
+        let v = std.json.Cursor.new(raw)
+        let k = v.kind()?
+        if !(k is .Object) {
+            return .Err(err_not_obj.clone())
+        }
+        v.skip_value()?
+        if !v.at_end() {
+            return .Err(err_bad_json.clone())
+        }
+        .Ok(true)
+    } catch {
+        std.json.Bad { .. } => .Err(err_bad_json.clone()),
+    }
+}
+
 pub fn parse_opencode_active(raw: str) -> Result<Vec<str>, str> {
+    match validate_root_object(raw, "opencode active response is not valid JSON", "opencode active response is not valid JSON") {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
     try {
         let c = std.json.Cursor.new(raw)
         let data = c.get_field("data")?
@@ -78,6 +100,10 @@ pub fn shell_status_is_terminal(st: str) -> bool {
 }
 
 pub fn parse_opencode_shell(raw: str) -> Result<bool, str> {
+    match validate_root_object(raw, "opencode shell response is not valid JSON", "opencode shell response is not valid JSON") {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
     try {
         let c = std.json.Cursor.new(raw)
         let data = c.get_field("data")?
@@ -119,6 +145,10 @@ pub fn parse_opencode_shell(raw: str) -> Result<bool, str> {
 }
 
 pub fn parse_parent_id(raw: str) -> Result<Option<str>, str> {
+    match validate_root_object(raw, "opencode session response is not valid JSON", "opencode session response is not valid JSON") {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
     try {
         let c = std.json.Cursor.new(raw)
         let data = c.get_field("data")?
@@ -221,14 +251,11 @@ pub fn parse_agy_procs(out: str) -> Result<bool, str> {
 
 // 解析 transcript.jsonl 单条完整记录的状态；畸形记录直接报错（由调用方记 unknown）。
 pub fn parse_transcript_status(line: str) -> Result<str, str> {
+    match validate_root_object(line, "transcript record is not a JSON object", "transcript record is not valid JSON") {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
     try {
-        let validator = std.json.Cursor.new(line)
-        let k = validator.kind()?
-        if !(k is .Object) {
-            return .Err("transcript record is not a JSON object")
-        }
-        // skip_value 严格校验整条 JSON，避免只读前几个字段放过截断内容。
-        validator.skip_value()?
         let c = std.json.Cursor.new(line)
         let ty = match c.opt_str("type")? {
             .Some(v) => v,

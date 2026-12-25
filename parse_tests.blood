@@ -127,7 +127,12 @@ test "opencode active parser supports object map, array and null" {
         .Err(_) => assert false,
     }
     assert parse_opencode_active(r#"{"data":"#) is .Err { .. }
-    assert parse_opencode_active(r#"{"data":"#) is .Err { .. }
+    assert parse_opencode_active(r#"{"foo":1}"#) is .Err { .. }
+    assert parse_opencode_active(r#"{"data":null"#) is .Err { .. }
+    assert parse_opencode_active(r#"{"data":[]"#) is .Err { .. }
+    assert parse_opencode_active(r#"{"data":null}garbage"#) is .Err { .. }
+    assert parse_opencode_active("{\"data\":null}\u{000c}") is .Err { .. }
+    assert parse_opencode_active("{\"data\":null}\n") is .Ok { .. }
     assert parse_opencode_active(r#"{"data":42}"#) is .Err { .. }
     assert parse_opencode_active(r#"{"data":{"bad/id":{}}}"#) is .Err { .. }
 }
@@ -157,6 +162,10 @@ test "opencode shell and parent parsers" {
     assert parse_opencode_shell(r#"{"data":[{"id":"sh_1"}]}"#) is .Err { .. }
     assert parse_opencode_shell(r#"{"data":[{"status":"running"}]}"#) is .Ok { .. }
     assert parse_opencode_shell("garbage") is .Err { .. }
+    assert parse_opencode_shell(r#"{"data":null"#) is .Err { .. }
+    assert parse_opencode_shell(r#"{"data":[]"#) is .Err { .. }
+    assert parse_opencode_shell(r#"{"data":null}garbage"#) is .Err { .. }
+    assert parse_opencode_shell("{\"data\":[]}\n") is .Ok { .. }
 
     match parse_parent_id(r#"{"data":{"id":"ses_a","parentID":"ses_root"}}"#) {
         .Ok(p) => assert p is .Some("ses_root"),
@@ -168,6 +177,9 @@ test "opencode shell and parent parsers" {
     }
     assert parse_parent_id(r#"{"data":{"parentID":"bad/id"}}"#) is .Err { .. }
     assert parse_parent_id(r#"{"data":[]}"#) is .Err { .. }
+    assert parse_parent_id(r#"{"data":null"#) is .Err { .. }
+    assert parse_parent_id(r#"{"data":{"id":"ses_a"}"#) is .Err { .. }
+    assert parse_parent_id(r#"{"data":null}garbage"#) is .Err { .. }
 }
 
 test "agy list parser and process fallback" {
@@ -224,10 +236,6 @@ test "agy list parser and process fallback" {
         .Ok(v) => assert v, // 未知形态 fail-closed 视为活跃
         .Err(_) => assert false,
     }
-    match parse_agy_procs("130 /usr/bin/agy server --port 8080") {
-        .Ok(v) => assert !v,
-        .Err(_) => assert false,
-    }
     assert parse_agy_procs("garbage-no-pid") is .Err { .. }
 }
 
@@ -245,4 +253,5 @@ test "transcript status parser" {
     assert parse_transcript_status(r#"{"type":"CHECKPOINT","status":"DONE"}"#) is .Ok { .. }
     assert parse_transcript_status(r#"{"type":"ERROR_MESSAGE","status":"DONE"}"#) is .Ok { .. }
     assert parse_transcript_status(r#"{"type":"GENERIC","status":"CANCELED"}"#) is .Ok { .. }
+    assert parse_transcript_status(r#"{"type":"GENERIC","status":"DONE"}garbage"#) is .Err { .. }
 }

@@ -7,8 +7,8 @@
 ## 功能与行为
 
 - **三源活动探测**
-  - **OpenCode**：通过 `opencode2` CLI API 读取活跃会话快照与后台 shell 状态；按 `parentID` 把子会话归组到根会话，根会话忙碌即视为活跃；`--exclude-session` / 环境变量按根会话排除（常用于排除自身所在会话及其子代理）。
-  - **agy CLI**：读取会话列表状态，并以 `pgrep -a -x agy` 进程探测兜底（跳过 `agy server` 等常驻/管理进程）。
+  - **OpenCode**：通过 `opencode` CLI API 读取活跃会话快照与后台 shell 状态；按 `parentID` 把子会话归组到根会话，根会话忙碌即视为活跃；`--exclude-session` / 环境变量按根会话排除（常用于排除自身所在会话及其子代理）。仅当活跃会话快照与父链解析均成功且无未排除活跃根会话时才查询 `/api/shell`。
+  - **agy CLI**：读取会话列表状态；仅在列表全部 `idle` 时以 `pgrep -a -x agy` 进程探测兜底（跳过 `agy server` 等常驻/管理进程）。
   - **Antigravity 桌面端**：读取转录目录中最新转录记录的状态，并参考最近写入时间窗口判定是否活跃。
 - **空闲关机**：所有来源连续 `Idle` 达 `--stable` 秒（默认 600）后执行 `shutdown.exe /s /t <countdown>`（默认 60 秒，最小 30 秒）。
 - **倒计时取消**：倒计时期间任一来源出现 `Active` 或 `Unknown`，立即调用有界 `shutdown.exe /a` 取消；取消成功即清理状态并重新累计完整稳定期。
@@ -17,7 +17,7 @@
 
 ### 核心安全设计
 
-- **fail-closed Unknown**：探测超时、启动失败、输出畸形/缺字段、父会话链缺失或循环、转录扫描失败等一律记为 `Unknown`；聚合优先级为 `Unknown > Active > Idle`。`Unknown` 会暂停空闲累计；倒计时内出现 `Unknown` 按“必须取消”处理，避免探测异常被误判为闲置关机。
+- **fail-closed Unknown**：探测超时、启动失败、输出畸形/缺字段（含截断 JSON、尾部垃圾与非法空白）、父会话链缺失或循环、转录扫描失败等一律记为 `Unknown`；聚合优先级为 `Unknown > Active > Idle`。`Unknown` 会暂停空闲累计；倒计时内出现 `Unknown` 按“必须取消”处理，避免探测异常被误判为闲置关机。
 - **父子会话归组**：OpenCode 子代理会话沿 `parentID` 追溯到根会话后按根判定忙闲；状态查询失败、缺链、循环、深度超限均 fail-closed 为 `Unknown`。
 - **有界 `/a`**：取消命令通过 `timeout -k` 与进程层超时双重限界，单次尝试有硬上界（约 1.6s），失败最多重试 2 次；取消无法确认时保留状态文件，供下次启动恢复时继续尝试取消。
 - **末段物理边界**：倒计时结束前预留 2.5s 取消窗口，并在最后阶段停止发起新探测（最小探测预算 1s，约 3.5s 物理边界），避免慢探测阻塞越过关机截止时间；倒计时轮询同步对齐截止时间（默认 5s，最后 10s 每秒一次）。
@@ -30,7 +30,7 @@
 - **clang**（构建/链接需要）
 - **WSL**（Linux 侧运行，可访问 `/mnt/c` 与 Windows `shutdown.exe`）
 - **Windows `shutdown.exe`**（默认路径 `/mnt/c/Windows/System32/shutdown.exe`，可通过环境变量覆盖）
-- 运行时标准工具：GNU `timeout`、`pgrep`、以及对应被监控源的 CLI（`opencode2`、`agy`）和 Antigravity 桌面端转录目录
+- 运行时标准工具：GNU `timeout`、`pgrep`、以及对应被监控源的 CLI（`opencode`、`agy`）和 Antigravity 桌面端转录目录
 
 ## 构建与测试
 
@@ -77,7 +77,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 | 环境变量 | 说明 |
 | --- | --- |
 | `WATCHMAN_EXCLUDE_SESSIONS` | 初始排除会话列表，逗号分隔（与 `--exclude-session` 合并） |
-| `WATCHMAN_OPENCODE2_BIN` | `opencode2` 可执行文件覆盖；未设置时依次尝试 `$HOME/.local/bin/opencode2`、`/usr/local/bin/opencode2`、PATH 中 `opencode2` |
+| `WATCHMAN_OPENCODE_BIN` | `opencode` 可执行文件覆盖；未设置时依次尝试 `$HOME/.local/bin/opencode`、`/usr/local/bin/opencode`、PATH 中 `opencode`。旧变量 `WATCHMAN_OPENCODE2_BIN` 已弃用，仅在 `WATCHMAN_OPENCODE_BIN` 未设或为空时兼容回退（主变量非空但无效仍 fail-closed） |
 | `WATCHMAN_AGY_BIN` | `agy` 可执行文件覆盖；未设置时依次尝试 `$HOME/.local/bin/agy`、`/usr/local/bin/agy`、PATH 中 `agy` |
 | `WATCHMAN_ANTIGRAVITY_BRAIN` | Antigravity 转录目录，默认 `$HOME/.gemini/antigravity/brain` |
 | `WATCHMAN_LOCK_FILE` | 单实例锁文件，默认 `/tmp/watchman.lock` |
